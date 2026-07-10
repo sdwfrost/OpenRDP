@@ -3,6 +3,7 @@ import unittest
 import itertools
 
 from openrdp import Scanner
+from openrdp import backend
 from openrdp.common import *
 import numpy as np
 
@@ -66,6 +67,58 @@ class TestCommon(unittest.TestCase):
             res_trps.append(trp)
         self.assertEqual(50, len(res_trps))
 
+    def test_skip_advances_without_building_triplet(self):
+        # skip() must advance the underlying combinations iterator exactly like
+        # next() would, without constructing a Triplet, so that interleaving
+        # skip()/next() reproduces the same triplets (at the same positions) as
+        # a full next()-only iteration. This is what openrdp/__init__.py's MPI
+        # code path (nprocs > 1) relies on to avoid every rank redundantly
+        # constructing every triplet.
+        all_trps = list(TripletGenerator(self.short_align, self.short_names))
+
+        gen = TripletGenerator(self.short_align, self.short_names)
+        kept = []
+        for i in range(len(all_trps)):
+            if i % 2 == 0:
+                kept.append((i, next(gen)))
+            else:
+                gen.skip()
+
+        for i, trp in kept:
+            self.assertTrue((trp.get_triplets() == all_trps[i].get_triplets()).all())
+            self.assertEqual(trp.get_trp_names(), all_trps[i].get_trp_names())
+
+        # skip()-ing exactly total_num_trps times must fully exhaust the
+        # generator (mirrors the `range(total_num_trps)` MPI loop bound).
+        gen2 = TripletGenerator(self.short_align, self.short_names)
+        for _ in range(len(all_trps)):
+            gen2.skip()
+        with self.assertRaises(StopIteration):
+            gen2.skip()
+
+    def test_skip_advances_ref_mode(self):
+        all_trps = list(TripletGenerator(self.short_align, self.short_names,
+                                          self.short_align_r, self.short_names_r))
+        gen = TripletGenerator(self.short_align, self.short_names,
+                               self.short_align_r, self.short_names_r)
+        kept = []
+        for i in range(len(all_trps)):
+            if i % 3 == 0:
+                kept.append((i, next(gen)))
+            else:
+                gen.skip()
+
+        for i, trp in kept:
+            self.assertTrue((trp.get_triplets() == all_trps[i].get_triplets()).all())
+            self.assertEqual(trp.get_trp_names(), all_trps[i].get_trp_names())
+
+        gen2 = TripletGenerator(self.short_align, self.short_names,
+                                self.short_align_r, self.short_names_r)
+        for _ in range(len(all_trps)):
+            gen2.skip()
+        with self.assertRaises(StopIteration):
+            gen2.skip()
+
     def test_reduce_to_unique_seqs(self):
         aln = np.array(['ATGCATTGCGA',
                         'ATGCATTGCGA',
@@ -79,10 +132,30 @@ class TestCommon(unittest.TestCase):
                    [125, 156, 281],
                    [463, 519, 982]]
         exp_chi2 = 1.12
-        exp_p_value = 0.891
+        exp_p_value = 0.29
         res_chi2, res_p_value = calculate_chi2(c_table)
         self.assertEqual(exp_chi2, round(res_chi2, 2))
         self.assertEqual(exp_p_value, round(res_p_value, 3))
+
+    def test_calculate_chi2_rejects_degenerate_table(self):
+        # A table with an entirely empty row (right region has length 0) makes the
+        # expected frequency for that row zero; scipy's chi2_contingency raises an
+        # uncaught ValueError on such tables, so calculate_chi2 must reject them first
+        # instead of crashing.
+        c_table = [[5, 5, 10], [0, 0, 0], [5, 5, 10]]
+        self.assertEqual((None, None), calculate_chi2(c_table))
+
+    def test_calculate_chi2_accepts_significant_discordant_table(self):
+        # A "perfect discordance" table (one region all-match, the other all-mismatch)
+        # is a valid, highly significant chi-squared table. The old raw-cell-count guard
+        # ((c_table[0][0] > 0 and c_table[0][1] > 0) or (c_table[1][0] > 0 and c_table[1][1] > 0))
+        # incorrectly rejected it, silently discarding real signal.
+        c_table = [[0, 5, 5], [5, 0, 5], [5, 5, 10]]
+        chi2, p_value = calculate_chi2(c_table)
+        self.assertIsNotNone(chi2)
+        self.assertIsNotNone(p_value)
+        self.assertGreater(chi2, 0)
+        self.assertLess(p_value, 0.05)
 
     def test_percent_diff_short(self):
         # Generate all pairs of sequences (5 sequences)
@@ -214,11 +287,20 @@ class TestCommon(unittest.TestCase):
         root, out = upgma(headers, matrix)
 
         # Check root node
+        # Distances a-b=1, a-c=3, a-d=9, b-c=2, b-d=4, c-d=5. First merge (a,b) at 1/2=0.5,
+        # dist to c = (3+2)/2 = 2.5 and to d = (9+4)/2 = 6.5 either way since both clusters
+        # being merged have size 1 (weighted and unweighted averaging coincide). Second
+        # merge (ab,c) at 2.5/2=1.25 (again unaffected: only the distance-to-remaining-
+        # cluster step depends on weighting, and (ab;c) is the last merge before the final
+        # root). The root merge (abc size=3, d size=1) does depend on weighting though:
+        # true UPGMA's size-weighted average is (3*6.5 + 1*5) / (3+1) = 6.0, giving
+        # root.dist = 6.0/2 = 3.0 -- not the plain/unweighted (WPGMA) average of
+        # (6.5+5)/2 = 5.75 giving 2.875, which this test previously (incorrectly) encoded.
         self.assertEqual(root.name, 'a;b;c;d')
-        self.assertAlmostEqual(root.dist, 2.875)
+        self.assertAlmostEqual(root.dist, 3.0)
         self.assertEqual(root.left.name, 'a;b;c')
         self.assertEqual(root.right.name, 'd')
-        self.assertAlmostEqual(root.right.p_dist, 2.875)
+        self.assertAlmostEqual(root.right.p_dist, 3.0)
 
         # Check middle layer
         self.assertEqual(root.left.left.name, 'a;b')
@@ -231,6 +313,61 @@ class TestCommon(unittest.TestCase):
         self.assertAlmostEqual(root.left.left.left.p_dist, 0.5)
         self.assertAlmostEqual(root.left.left.right.p_dist, 0.5)
 
+    def test_identify_recombinant_computes_each_index_independently(self):
+        # Sequence A's upstream distances to B and C are equal (degenerate -> NaN for A),
+        # but B and C both have real, non-degenerate correlations: B's is +1.0, C's is the
+        # smallest at -1.0. The previous elif-chain stopped as soon as A's degenerate check
+        # succeeded, leaving B and C's r_coeff at the literal default 0 (never computing
+        # their real pearsonr) -- combined with np.argmin's "freezes on the first NaN"
+        # behavior, that made the old code always pick A (the degenerate index) here,
+        # rather than C (the real, most-negative-correlation recombinant).
+        seq_a = list('AAAA' + 'CCCC')
+        seq_b = list('AAAT' + 'CCCT')
+        seq_c = list('AATA' + 'CTTT')
+        seq_array = np.array([seq_a, seq_b, seq_c])
+        trp = Triplet(seq_array, ['A', 'B', 'C'])
+
+        rec_name, p_names = identify_recombinant(trp, (4, 4))
+        self.assertEqual('C', rec_name)
+        self.assertEqual(sorted(['A', 'B']), sorted(p_names))
+
+    def test_identify_recombinant_all_degenerate_falls_back(self):
+        # When every index's upstream/downstream distances are degenerate (e.g. all three
+        # sequences identical), r_coeff is all-NaN and there is no statistically
+        # meaningful choice; np.nanargmin raises ValueError on all-NaN input, so
+        # identify_recombinant must fall back to a deterministic choice instead of
+        # crashing.
+        seq_array = np.array([list('AAAACCCC')] * 3)
+        trp = Triplet(seq_array, ['A', 'B', 'C'])
+        rec_name, p_names = identify_recombinant(trp, (4, 4))
+        self.assertEqual('A', rec_name)
+        self.assertEqual(['B', 'C'], p_names)
+
+    def test_merge_breakpoints_transitive_chain(self):
+        # A chain of pairwise-touching-but-not-all-mutually-overlapping regions must
+        # merge into one, regardless of input order. The previous implementation mutated
+        # the per-key region list while iterating over it (via `.remove()` inside a `for
+        # region in results_dict[key]:` loop), which depended on processing order and
+        # could return spurious extra disjoint regions instead of the correct single
+        # merged span. Force the Python fallback path (bypassing the already-correct Rust
+        # `merge_breakpoints_numeric`) so this actually exercises the fixed code.
+        raw_results = [
+            ('rec', ('p1', 'p2'), 5, 7, 0.01),
+            ('rec', ('p1', 'p2'), 1, 3, 0.02),
+            ('rec', ('p1', 'p2'), 3, 5, 0.03),
+        ]
+        original = backend.HAS_RUST
+        try:
+            backend.HAS_RUST = False
+            merged = merge_breakpoints(raw_results)
+        finally:
+            backend.HAS_RUST = original
+
+        self.assertEqual(1, len(merged))
+        rec_name, parents, start, end, p_value = merged[0]
+        self.assertEqual('rec', rec_name)
+        self.assertEqual(1, start)
+        self.assertEqual(7, end)
 
     def test_find_min(self):
         matrix = np.array([

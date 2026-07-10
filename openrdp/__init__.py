@@ -2,6 +2,7 @@ import _io
 import sys
 import os
 import configparser
+import warnings
 import numpy as np
 from collections import OrderedDict
 from scipy.special import comb as ncomb
@@ -278,6 +279,25 @@ class Scanner:
         if ref_file:
             self._import_data(ref_file, True)
 
+            # ThreeSeq and GeneConv have no reference-alignment mode at all
+            # (neither ThreeSeq.__init__/execute nor GeneConv.__init__/execute
+            # accepts a ref_align/ref_file-like parameter -- see the plain
+            # `ThreeSeq(infile)` / `geneconv.execute(infile)` calls below,
+            # which only ever see `infile`). Previously `ref_file` was
+            # silently ignored for these two methods with no indication to
+            # the caller, so a user selecting e.g. methods=['bootscan',
+            # 'threeseq'] with a ref_file would get correct reference-mode
+            # Bootscan results sitting right next to ThreeSeq results
+            # computed over the *entire* (non-reference) alignment, with no
+            # warning that the two used different inputs.
+            ignored = [alias for alias in ('threeseq', 'geneconv') if alias in self.methods]
+            if ignored:
+                warnings.warn(
+                    "ref_file was provided, but {} do{} not support reference-alignment mode "
+                    "and will scan the full input alignment instead, ignoring ref_file.".format(
+                        ' and '.join(ignored), 'es' if len(ignored) == 1 else ''),
+                    stacklevel=2)
+
         tmethods = {}
         for alias, a in aliases.items():
             
@@ -399,6 +419,37 @@ class Scanner:
                 if use_bulk_siscan:
                     self.print("Finished Siscan Analysis")
 
+            # Bulk, all-triplets RDP/MaxChi/Chimaera paths -- same
+            # rationale as use_bulk_siscan above (see each method's own
+            # execute_all docstring). MaxChi/Chimaera additionally require
+            # fixed_win_size, matching their own per-triplet execute()'s
+            # Rust-fast-path gating (the Rust kernel doesn't implement the
+            # variable-window algorithm).
+            use_bulk_rdp = 'rdp' in tmethods and not ref_file
+            if use_bulk_rdp:
+                self.print("Starting RDP Analysis")
+                use_bulk_rdp = tmethods['rdp'].execute_all(self.seq_names)
+                if use_bulk_rdp:
+                    self.print("Finished RDP Analysis")
+
+            use_bulk_maxchi = (
+                'maxchi' in tmethods and not ref_file and tmethods['maxchi'].fixed_win_size
+            )
+            if use_bulk_maxchi:
+                self.print("Starting MaxChi Analysis")
+                use_bulk_maxchi = tmethods['maxchi'].execute_all(self.seq_names, fail=self.fail)
+                if use_bulk_maxchi:
+                    self.print("Finished MaxChi Analysis")
+
+            use_bulk_chimaera = (
+                'chimaera' in tmethods and not ref_file and tmethods['chimaera'].fixed_win_size
+            )
+            if use_bulk_chimaera:
+                self.print("Starting Chimaera Analysis")
+                use_bulk_chimaera = tmethods['chimaera'].execute_all(self.seq_names, fail=self.fail)
+                if use_bulk_chimaera:
+                    self.print("Finished Chimaera Analysis")
+
             temp = [] # just for bootscan
             for trp_count, triplet in enumerate(triplets):
                 self.print("Scanning triplet {} / {}".format(trp_count + 1, total_num_trps))
@@ -409,7 +460,13 @@ class Scanner:
                         if use_bulk_siscan:
                             continue
                         tmethod.execute(triplet, tree = tree, random_seed=self.seed)
+                    elif alias == 'rdp':
+                        if use_bulk_rdp:
+                            continue
+                        tmethod.execute(triplet)
                     elif alias in ('maxchi', 'chimaera'):
+                        if (alias == 'maxchi' and use_bulk_maxchi) or (alias == 'chimaera' and use_bulk_chimaera):
+                            continue
                         tmethod.execute(triplet, fail=self.fail)
                     else:
                         tmethod.execute(triplet)
@@ -470,8 +527,9 @@ class Scanner:
                 tmethods.update({'bootscan': boot})
 
             temp = [] # hold all results from execute
-            for trp_count, triplet in enumerate(triplets):
+            for trp_count in range(total_num_trps):
                 if trp_count % nprocs == my_rank:
+                    triplet = next(triplets)
                     if self.verbose:
                         self.print("Scanning triplet {} / {}".format(trp_count + 1, total_num_trps))
                     for alias, tmethod in tmethods.items():
@@ -479,8 +537,19 @@ class Scanner:
                             temp.append(tmethod.execute((trp_count, triplet)))
                         elif alias == 'siscan':
                             tmethod.execute(triplet, tree=tree, random_seed = self.seed)
+                        elif alias in ('maxchi', 'chimaera'):
+                            tmethod.execute(triplet, fail=self.fail)
                         else:
                             tmethod.execute(triplet)
+                else:
+                    # Skip past this triplet's indices without building the
+                    # (relatively expensive) Triplet object -- see
+                    # TripletGenerator.skip's docstring in openrdp/common.py.
+                    # Previously every rank built EVERY triplet (via the shared
+                    # `for trp_count, triplet in enumerate(triplets):` iteration)
+                    # even though it only ever used its own 1/nprocs share,
+                    # defeating the point of MPI-parallelizing this phase.
+                    triplets.skip()
 
             if 'bootscan' in self.methods:
                 # manual execute_all()

@@ -11,22 +11,15 @@ from . import backend
 
 
 @lru_cache(maxsize=None)
-def _z_cut_for_num_windows(num_windows):
+def _z_cut_for_num_windows(num_windows, max_pvalue):
     """
-    Cached `norm.ppf(1 - 0.05/num_windows)` (a Bonferroni-corrected z-score
-    cutoff). `num_windows` is always a small integer (an integer division of
-    two alignment-derived lengths), so the same handful of values recur
-    across every call to `find_interval`/`find_signal` for a given
-    alignment/config -- profiling on a 15-sequence/3000bp synthetic
-    alignment found `norm.ppf` being called ~137,000 times (via
-    `find_interval`, itself called from `find_signal`'s loop over every
-    candidate interval) with IDENTICAL arguments each time, costing ~9s of
-    a ~32s full-methods run (scipy's `ppf` has substantial fixed overhead
-    per call: `argsreduce`, `broadcast_arrays`, etc., not related to this
-    being computationally hard). Caching removes essentially all of that
-    cost the first time each distinct `num_windows` value is seen.
+    Cached `norm.ppf(1 - max_pvalue / num_windows)` Bonferroni-corrected
+    z-score cutoff. `num_windows` and `max_pvalue` take on only a small
+    handful of alignment/config-derived values across a scan, so caching
+    avoids repeating scipy's relatively heavy `ppf` dispatch work for the
+    same arguments.
     """
-    return norm.ppf(1 - (0.05 / num_windows))
+    return norm.ppf(1 - (max_pvalue / num_windows))
 
 
 # Which of the 5 "shapes" (equality-partition block-size patterns of the 4
@@ -121,6 +114,7 @@ class Siscan:
         :param random_seed: the random seed
         """
         self.align = align
+        self.ref_align = ref_align
         if settings:
             self.set_options_from_config(settings)
             self.validate_options(align)
@@ -175,6 +169,10 @@ class Siscan:
             print("Invalid option for 'scan_perm_num'.\nUsing default value (100) instead.")
             self.scan_perm_num = 100
 
+        if self.max_pvalues <= 0 or self.max_pvalues > 1:
+            print("Invalid option for 'max_pvalue'.\nUsing default value (0.05) instead.")
+            self.max_pvalues = 0.05
+
     @staticmethod
     def count_patterns(seq_array):
         return backend.siscan_count_patterns(seq_array)
@@ -200,31 +198,66 @@ class Siscan:
 
         return sum_pat_counts
 
-    def find_interval(self, ind, maj, close, ps):
+    def _num_windows(self, align_len):
+        return len(range(0, align_len, self.step_size))
+
+    def _window_scan_dense(self, sequences, out, random_seed):
+        align_len = min(sequences.shape[1], len(out))
+        rust_scores = backend.siscan_window_scan_dense(
+            sequences, out, align_len, self.win_size, self.step_size, self.scan_perm_num, random_seed
+        )
+        if rust_scores is not None:
+            return rust_scores
+
+        num_windows = self._num_windows(align_len)
+        z_pattern_values = np.zeros((num_windows, 15), dtype=float)
+        z_sum_values = np.zeros((num_windows, 9), dtype=float)
+        window_bounds = np.zeros((num_windows, 2), dtype=int)
+
+        for window_index, window in enumerate(range(0, align_len, self.step_size)):
+            win_end = min(window + self.win_size, align_len)
+            window_bounds[window_index] = (window, win_end - 1)
+
+            a = sequences[0][window: win_end]
+            b = sequences[1][window: win_end]
+            c = sequences[2][window: win_end]
+            d = out[window: win_end]
+
+            seq_array = np.array([a, b, c, d])
+            pat_counts = self.count_patterns(seq_array)
+            sum_pat_counts = self.sum_pattern_counts(pat_counts)
+            pat_mean, pat_var, sum_mean, sum_var = _siscan_analytic_null_moments(pat_counts)
+
+            z_pat_counts = np.zeros(15, dtype=float)
+            for num, value in enumerate(pat_counts):
+                sd = pat_var[num] ** 0.5
+                if sd != 0:
+                    z_pat_counts[num] = (value - pat_mean[num]) / sd
+
+            z_sum_counts = np.zeros(9, dtype=float)
+            for num, value in enumerate(sum_pat_counts):
+                sd = sum_var[num] ** 0.5
+                if sd != 0:
+                    z_sum_counts[num] = (value - sum_mean[num]) / sd
+
+            z_pattern_values[window_index] = z_pat_counts
+            z_sum_values[window_index] = z_sum_counts
+
+        return z_pattern_values, z_sum_values, window_bounds
+
+    def find_interval(self, ind, maj, close, ps, z_cut=None):
         """
         close, major/major zlist
         maj, major/minor zlist
         ind of list to start looking
         ps int, ind of which p/s on the array of maj is the one we care about
         """
-        z_cut = _z_cut_for_num_windows(len(close) // self.win_size)
-        # Cache the length once instead of calling `len(maj)` on every loop
-        # iteration -- `len()` on a numpy array is O(1), but this loop can
-        # run thousands of times per triplet, so even the small per-call
-        # dispatch overhead adds up (measured ~25.7 million `len()` calls
-        # across a real 20-sequence/1140-triplet profiling run).
+        if z_cut is None:
+            z_cut = _z_cut_for_num_windows(len(close), self.max_pvalues)
         maj_len = len(maj)
         end = ind
-        while True:
-            if end >= maj_len:
-                break
-            if maj[end][ps] and close[end][ps]:
-                if maj[end][ps] > close[end][ps] and maj[end][ps] > z_cut:
-                    end += 1
-                else:
-                    break
-            else:
-                break
+        while end < maj_len and maj[end][ps] > close[end][ps] and maj[end][ps] > z_cut:
+            end += 1
 
         return ind, end - 1
 
@@ -237,63 +270,27 @@ class Siscan:
 
         return list of indexes that matter, ind is the pattern/sum that matters
         """
-        # use f1 and f2 to keep the intervals where it is found to be significant
         m1_intervals, m2_intervals = [], []
-        z_cut = _z_cut_for_num_windows(len(self.align[0]) // self.step_size)
-        # Cache once instead of calling `len(close)` on every loop
-        # iteration below (see the matching comment in `find_interval`).
+        z_cut = _z_cut_for_num_windows(len(close), self.max_pvalues)
         close_len = len(close)
-        # check per pattern/sum
         for ps in range(4):
-
             ind, ind2 = 0, 0
             while ind < close_len:
-                
                 value = maj1[ind][ps]
-
-                # if any pattern for the minor and major is greater than major major
-                if value:
-                    if value > close[ind][ps] and value > z_cut:
-                        # in this case `i` is the index of the pattern of importance
-                        start, new = self.find_interval(ind, maj1, close, ps)
-                        # `find_interval` can return `new < start` (a
-                        # degenerate/empty interval) when the very first
-                        # position already fails its own internal
-                        # `maj[end][ps] and close[end][ps]` truthiness
-                        # check (e.g. `close[ind][ps] == 0.0` exactly).
-                        # Before the exact analytic null-distribution
-                        # formula (see `_siscan_analytic_null_moments`),
-                        # Monte-Carlo-sampled z-scores essentially never
-                        # landed on exactly 0.0, so this case was
-                        # vanishingly rare; the exact formula can and does
-                        # produce exact 0.0 (or exactly-tied) z-scores
-                        # routinely. Previously, `ind = new` (`new ==
-                        # ind - 1` here) followed by the loop's own `ind +=
-                        # 1` silently undid itself, re-testing the SAME
-                        # `ind` forever (an infinite loop appending
-                        # duplicate degenerate intervals). Only advance
-                        # `ind` to a genuine, non-degenerate interval's end;
-                        # otherwise just fall through to the unconditional
-                        # `ind += 1` below to guarantee forward progress.
-                        if new >= start:
-                            ps_fin = self.get_ps(signal, 0, ps) # identifier for later use to optimize shuffling (ok, upon further checking it's super slow still here)
-                            m1_intervals.append((start, new, signal, ps_fin)) # which pattern/sum, and starting index and ending index of the recombinant region
-                            ind = new # so we don't keep adding them back and forth
+                if value > close[ind][ps] and value > z_cut:
+                    start, new = self.find_interval(ind, maj1, close, ps, z_cut=z_cut)
+                    ps_fin = self.get_ps(signal, 0, ps)
+                    m1_intervals.append((start, new, signal, ps_fin))
+                    ind = new
                 ind += 1
 
             while ind2 < close_len:
-                # do again with maj2
                 value = maj2[ind2][ps]
-                if value:
-                    if value > close[ind2][ps] and value > z_cut:
-                        start2, new2 = self.find_interval(ind2, maj2, close, ps)
-                        # See the matching comment above `find_interval`
-                        # call for maj1: guard against the same
-                        # non-advancing-interval infinite loop.
-                        if new2 >= start2:
-                            ps_fin = self.get_ps(signal, 1, ps)
-                            m2_intervals.append((start2, new2, signal, ps_fin))
-                            ind2 = new2
+                if value > close[ind2][ps] and value > z_cut:
+                    start2, new2 = self.find_interval(ind2, maj2, close, ps, z_cut=z_cut)
+                    ps_fin = self.get_ps(signal, 1, ps)
+                    m2_intervals.append((start2, new2, signal, ps_fin))
+                    ind2 = new2
                 ind2 += 1
 
         return m1_intervals, m2_intervals        
@@ -428,97 +425,7 @@ class Siscan:
         out = triplet.sequences[selected_seq].copy()
         np.random.shuffle(out)
 
-        window_scores = backend.siscan_window_zscores(
-            triplet.sequences, out, triplet.sequences.shape[1], self.win_size,
-            self.step_size, self.scan_perm_num, random_seed,
-        )
-        if window_scores is not None:
-            z_pattern_values, z_sum_values = window_scores
-        else:
-            # Initialize list to map z_values to window positions. Use 0.0
-            # (not None) as the "not yet computed" sentinel: downstream
-            # `find_interval`/`find_signal`'s `if value:` checks treat 0.0
-            # and None identically (both falsy), but 0.0 lets the whole
-            # structure be converted to a plain numeric numpy array below
-            # without a separate None-handling pass.
-            z_pattern_values = [[0.0 for i in range(14)] for j in range(triplet.sequences.shape[1])]
-            z_sum_values = [[0.0 for i in range(9)] for j in range(triplet.sequences.shape[1])]
-
-            # Based on leading edge of the window
-            for window in range(0, self.align.shape[1], self.step_size):
-                win_end = window + self.win_size
-                
-                # shouldn't run if it doesn't get plotted
-                # TODO check if this is the right way to handle it and not to just put at end
-                if (window + win_end)//2 >= len(z_pattern_values):
-                    continue
-
-                # Label sequences
-                a = triplet.sequences[0][window: win_end]
-                b = triplet.sequences[1][window: win_end]
-                c = triplet.sequences[2][window: win_end]
-                d = out[window: win_end]
-
-                # (1) Count number of positions within a window that conform to each pattern
-                seq_array = np.array([a, b, c, d])
-                pat_counts = self.count_patterns(seq_array)
-
-                # (2) Sum counts where 2 sequences are identical 
-                # RDP5 does 2 and three together along with permutations
-                sum_pat_counts = self.sum_pattern_counts(pat_counts)
-
-                # (4) Exact analytic null-distribution moments (see
-                # `_siscan_analytic_null_moments`'s doc comment /
-                # `analytic_null_moments` in src/siscan.rs for the
-                # derivation) replace what used to be a
-                # `scan_perm_num`-sample per-window Monte Carlo loop here,
-                # so this (Rust-unavailable) fallback path stays exact and
-                # consistent with the Rust kernel, and no longer pays
-                # O(scan_perm_num * win_size) per window.
-                pat_mean, pat_var, sum_mean, sum_var = _siscan_analytic_null_moments(pat_counts)
-
-                # (5) Calculate Z-scores for each pattern and sum of patterns for each window, position should be middle of window
-                z_pat_counts = [0 for i in pat_counts]
-                for num, value in enumerate(pat_counts): # if none it will give error
-                    sd = pat_var[num] ** 0.5
-                    if sd == 0:
-                        continue
-                    z_pat_counts[num] = (value - pat_mean[num]) / sd
-
-                z_sum_counts = [0 for i in sum_pat_counts]
-                for num, value in enumerate(sum_pat_counts):
-                    sd = sum_var[num] ** 0.5
-                    if sd == 0:
-                        continue
-                    z_sum_counts[num] = (value - sum_mean[num]) / sd
-
-                # update to total by middle of window
-                z_pattern_values[(window + win_end)//2] = z_pat_counts
-                z_sum_values[(window + win_end)//2] = z_sum_counts
-
-        # extract the patterns and sums according to which patterns are describing each pattern
-        # Vectorized with numpy instead of a per-position Python loop:
-        # profiling on a real 20-sequence/2688bp alignment (1140 triplets)
-        # found this loop's own overhead costing ~3.7s of Siscan's total
-        # runtime (`Siscan.execute`'s own tottime was the single largest
-        # contributor in the whole 7-method pipeline after the analytic
-        # null-distribution fix eliminated the Monte Carlo permutation
-        # cost). `z_pattern_values`/`z_sum_values` are always plain
-        # (align_len x 15)/(align_len x 9) numeric arrays at this point
-        # (never `None`, see the fallback branch's initialization above),
-        # so column-selecting via numpy fancy indexing replaces the
-        # Python-level per-row list construction entirely.
-        z_pattern_arr = np.asarray(z_pattern_values, dtype=float)
-        z_sum_arr = np.asarray(z_sum_values, dtype=float)
-        # `.tolist()` converts back to plain nested Python lists: the
-        # downstream `find_signal`/`find_interval` scan one scalar element
-        # at a time in a `while` loop (not a vectorizable access pattern),
-        # and per-element numpy scalar indexing (`arr[i][j]`) has enough
-        # overhead of its own that it was measurably SLOWER there than
-        # plain Python list indexing -- confirmed via profiling (keeping
-        # these as numpy arrays regressed `find_signal`'s own time from
-        # ~3.1s to ~3.6s on the real 20-sequence benchmark). This keeps the
-        # numpy-vectorized construction win above without paying that cost.
+        z_pattern_arr, z_sum_arr, window_bounds = self._window_scan_dense(triplet.sequences, out, random_seed)
         seq_1_2 = np.column_stack((
             z_pattern_arr[:, 2], z_pattern_arr[:, 7], z_sum_arr[:, 0], z_sum_arr[:, 3],
         )).tolist()  # p2/8, s1/4, 1==2
@@ -536,11 +443,35 @@ class Siscan:
         # find major combination
         s1, s2, s3 = triplet.names
         names = [s1, s2, s3]
-        parent1, parent2 = find_parent(s1, s2, s3, tree)
+        if isinstance(self.ref_align, np.ndarray):
+            # Ref-mode: triplet.names is always (query, ref1, ref2) -- see
+            # TripletGenerator.next(). The 2 reference sequences are the
+            # only possible parents (the query is the only possible
+            # recombinant candidate), by construction of ref-mode scanning,
+            # so this is known directly and unconditionally, without a tree
+            # lookup. This also sidesteps a latent bug in `find_parent`:
+            # `tree` is built from only the query alignment
+            # (`setup_upgma(self.alignment, self.seq_names)` in
+            # Scanner.run_scans), so it never contains the reference names,
+            # and `find_dist` incorrectly reports `found=True` with a
+            # meaningless distance value for a name it never actually finds
+            # in the tree (rather than raising or reporting `found=False`).
+            # This happened to still select the correct (parent1, parent2)
+            # = (ref1, ref2) in every case tested here, because the
+            # "distance" between the two (both absent) reference names
+            # always degenerates to exactly 0, the minimum possible value
+            # -- but that is a coincidence of `find_dist`'s traversal order,
+            # not a property anyone should rely on (e.g. it would break if
+            # every query sequence were identical, giving the query a
+            # genuine leaf-to-root distance of 0 too).
+            recombinant = s1
+            parent1, parent2 = s2, s3
+        else:
+            parent1, parent2 = find_parent(s1, s2, s3, tree)
 
-        for i in triplet.names:
-            if not i in (parent1, parent2):
-                recombinant = i
+            for i in triplet.names:
+                if not i in (parent1, parent2):
+                    recombinant = i
 
         # use this variable as indicator to see which group is major and which is minor        
         signal = names.index(recombinant)
@@ -554,6 +485,10 @@ class Siscan:
 
         x, y, z = signal_orders[signal]
         min1, min2 = self.find_signal(x, y, z, signal)
+        num_windows = len(window_bounds)
+        if num_windows == 0:
+            return
+        final_threshold = self.max_pvalues / num_windows
 
         for signals in [min1, min2]:
             for ind, (start, end, signal, lr) in enumerate(signals):
@@ -568,17 +503,18 @@ class Siscan:
                 ]
 
                 x, y, z = sequence_orders[signal]
-                start = self.adjust_nt_f(x, y, z, start, end)
-                end = self.adjust_nt_r(x, y, z, end, start)
+                start = self.adjust_nt_f(x, y, z, window_bounds[start][0], window_bounds[end][1])
+                end = self.adjust_nt_r(x, y, z, window_bounds[end][1], start)
                 
                 # if the window does not continue, don't draw new window and discard
                 # TODO: in second thought, I have no idea if this is right or not, need to check
                 if end == start:
                     continue 
 
-                p_val = norm.sf(self.shuffle(x, y, z, out, lr))
+                region = slice(start, end + 1)
+                p_val = norm.sf(self.shuffle(x[region], y[region], z[region], out[region], lr))
                 
-                if p_val < 0.05/(len(range(0, self.align.shape[1], self.step_size))):
+                if p_val < final_threshold:
                     self.raw_results.append((recombinant, (parent1, parent2), start, end, p_val))
 
         return
@@ -650,12 +586,16 @@ class Siscan:
         outgroup_perm = np.arange(align_len)
         np.random.shuffle(outgroup_perm)
 
-        z_cut_find_signal = _z_cut_for_num_windows(align_len // self.step_size)
-        z_cut_find_interval = _z_cut_for_num_windows(align_len // self.win_size)
+        num_windows = self._num_windows(align_len)
+        if num_windows == 0:
+            self.raw_results = []
+            return True
+        z_cut = _z_cut_for_num_windows(num_windows, self.max_pvalues)
+        final_threshold = self.max_pvalues / num_windows
 
         result = backend.siscan_scan_all(
             names, self.align, align_len, tree_dist, selected_seq, outgroup_perm.tolist(),
-            self.win_size, self.step_size, z_cut_find_signal, z_cut_find_interval,
+            self.win_size, self.step_size, z_cut, z_cut, final_threshold,
         )
         if result is None:
             return False

@@ -7,7 +7,7 @@ use statrs::distribution::{ContinuousCDF, Normal};
 
 use crate::common::PAR_THRESHOLD;
 
-fn add_pattern_count(counts: &mut [usize; 15], a: u8, b: u8, c: u8, d: u8) {
+fn pattern_index(a: u8, b: u8, c: u8, d: u8) -> usize {
     let ab = a == b;
     let ac = a == c;
     let ad = a == d;
@@ -15,50 +15,42 @@ fn add_pattern_count(counts: &mut [usize; 15], a: u8, b: u8, c: u8, d: u8) {
     let bd = b == d;
     let cd = c == d;
     if !ab && !ac && !ad && !bc && !bd && !cd {
-        counts[0] += 1;
+        0
+    } else if ab && !ac && !ad && !cd {
+        1
+    } else if ac && !ab && !ad && !bd {
+        2
+    } else if ad && !ab && !ac && !bc {
+        3
+    } else if bc && !ab && !bd && !ad {
+        4
+    } else if bd && !ab && !bc && !ac {
+        5
+    } else if cd && !bc && !ac && !ab {
+        6
+    } else if ab && cd && !bc {
+        7
+    } else if ac && bd && !bc {
+        8
+    } else if ad && bc && !ab {
+        9
+    } else if ab && bc && !ad {
+        10
+    } else if ab && bd && !ac {
+        11
+    } else if ac && cd && !ab {
+        12
+    } else if bc && cd && !ab {
+        13
+    } else if ab && bc && ad {
+        14
+    } else {
+        unreachable!("column equality pattern should match exactly one Siscan pattern");
     }
-    if ab && !ac && !ad && !cd {
-        counts[1] += 1;
-    }
-    if ac && !ab && !ad && !bd {
-        counts[2] += 1;
-    }
-    if ad && !ab && !ac && !bc {
-        counts[3] += 1;
-    }
-    if bc && !ab && !bd && !ad {
-        counts[4] += 1;
-    }
-    if bd && !ab && !bc && !ac {
-        counts[5] += 1;
-    }
-    if cd && !bc && !ac && !ab {
-        counts[6] += 1;
-    }
-    if ab && cd && !bc {
-        counts[7] += 1;
-    }
-    if ac && bd && !bc {
-        counts[8] += 1;
-    }
-    if ad && bc && !ab {
-        counts[9] += 1;
-    }
-    if ab && bc && !ad {
-        counts[10] += 1;
-    }
-    if ab && bd && !ac {
-        counts[11] += 1;
-    }
-    if ac && cd && !ab {
-        counts[12] += 1;
-    }
-    if bc && cd && !ab {
-        counts[13] += 1;
-    }
-    if ab && bc && ad {
-        counts[14] += 1;
-    }
+}
+
+fn add_pattern_count(counts: &mut [usize; 15], a: u8, b: u8, c: u8, d: u8) {
+    counts[pattern_index(a, b, c, d)] += 1;
 }
 
 #[pyfunction]
@@ -237,6 +229,60 @@ fn analytic_null_moments(true_counts: &[usize; 15]) -> ([f64; 15], [f64; 15], [f
     (pat_mean, pat_var, sum_mean, sum_var)
 }
 
+fn zscores_from_counts(true_counts: &[usize; 15]) -> ([f64; 15], [f64; 9]) {
+    let true_sums = siscan_sum_pattern_counts(true_counts);
+    let (pat_mean, pat_var, sum_mean, sum_var) = analytic_null_moments(true_counts);
+    let mut pat_z = [0.0; 15];
+    let mut sum_z = [0.0; 9];
+    for i in 0..15 {
+        let sd = pat_var[i].sqrt();
+        if sd != 0.0 {
+            pat_z[i] = (true_counts[i] as f64 - pat_mean[i]) / sd;
+        }
+    }
+    for i in 0..9 {
+        let sd = sum_var[i].sqrt();
+        if sd != 0.0 {
+            sum_z[i] = (true_sums[i] as f64 - sum_mean[i]) / sd;
+        }
+    }
+    (pat_z, sum_z)
+}
+
+fn zscore_for_slice(
+    parent1: &[u8],
+    parent2: &[u8],
+    recombinant: &[u8],
+    out: &[u8],
+    use_pattern: bool,
+    index: usize,
+) -> f64 {
+    let len = parent1
+        .len()
+        .min(parent2.len())
+        .min(recombinant.len())
+        .min(out.len());
+    if len == 0 {
+        return f64::NAN;
+    }
+    let mut true_counts = [0usize; 15];
+    for i in 0..len {
+        add_pattern_count(
+            &mut true_counts,
+            parent1[i],
+            parent2[i],
+            recombinant[i],
+            out[i],
+        );
+    }
+    let (pat_z, sum_z) = zscores_from_counts(&true_counts);
+    if use_pattern {
+        *pat_z.get(index).unwrap_or(&f64::NAN)
+    } else {
+        *sum_z.get(index).unwrap_or(&f64::NAN)
+    }
+}
+
 #[pyfunction]
 pub fn siscan_shuffle_zscore(
     parent1: &[u8],
@@ -251,55 +297,92 @@ pub fn siscan_shuffle_zscore(
     // `analytic_null_moments` rather than by seeded permutation sampling.
     _seed: u64,
 ) -> PyResult<f64> {
-    let len = parent1
-        .len()
-        .min(parent2.len())
-        .min(recombinant.len())
-        .min(out.len());
-    if len == 0 || permutations == 0 {
+    if permutations == 0 {
         return Ok(f64::NAN);
     }
-    let mut true_counts = [0usize; 15];
-    for i in 0..len {
-        add_pattern_count(
-            &mut true_counts,
-            parent1[i],
-            parent2[i],
-            recombinant[i],
-            out[i],
-        );
-    }
-    let true_value = if use_pattern {
-        *true_counts.get(index).unwrap_or(&0) as f64
-    } else {
-        *siscan_sum_pattern_counts(&true_counts)
-            .get(index)
-            .unwrap_or(&0) as f64
-    };
+    Ok(zscore_for_slice(
+        parent1,
+        parent2,
+        recombinant,
+        out,
+        use_pattern,
+        index,
+    ))
+}
 
-    // Exact analytic null-distribution moments (see `analytic_null_moments`)
-    // replace what used to be a `permutations`-sample Monte Carlo estimate.
-    // `permutations`/`seed` are accepted for API/config-file compatibility
-    // (config files may still specify `scan_perm_num`) but no longer drive
-    // any sampling.
-    let (pat_mean, pat_var, sum_mean, sum_var) = analytic_null_moments(&true_counts);
-    let (mean, variance) = if use_pattern {
-        (
-            *pat_mean.get(index).unwrap_or(&0.0),
-            *pat_var.get(index).unwrap_or(&0.0),
-        )
-    } else {
-        (
-            *sum_mean.get(index).unwrap_or(&0.0),
-            *sum_var.get(index).unwrap_or(&0.0),
-        )
-    };
-    let sd = variance.sqrt();
-    if sd == 0.0 {
-        Ok(f64::NAN)
-    } else {
-        Ok((true_value - mean) / sd)
+fn compute_window_zscores_dense(
+    seq0: &[u8],
+    seq1: &[u8],
+    seq2: &[u8],
+    out: &[u8],
+    align_len: usize,
+    win_size: usize,
+    step_size: usize,
+) -> (Vec<[f64; 15]>, Vec<[f64; 9]>, Vec<(usize, usize)>) {
+    if align_len == 0 || win_size == 0 || step_size == 0 {
+        return (vec![], vec![], vec![]);
     }
+    let seq_len = align_len
+        .min(seq0.len())
+        .min(seq1.len())
+        .min(seq2.len())
+        .min(out.len());
+    if seq_len == 0 {
+        return (vec![], vec![], vec![]);
+    }
+
+    let pattern_indices: Vec<usize> = (0..seq_len)
+        .map(|idx| pattern_index(seq0[idx], seq1[idx], seq2[idx], out[idx]))
+        .collect();
+    let window_starts: Vec<usize> = (0..seq_len).step_by(step_size).collect();
+    if window_starts.is_empty() {
+        return (vec![], vec![], vec![]);
+    }
+
+    let mut counts = [0usize; 15];
+    let mut current_start = 0usize;
+    let mut current_end = win_size.min(seq_len);
+    for &pattern in &pattern_indices[current_start..current_end] {
+        counts[pattern] += 1;
+    }
+
+    let mut pattern_values = Vec::with_capacity(window_starts.len());
+    let mut sum_values = Vec::with_capacity(window_starts.len());
+    let mut window_bounds = Vec::with_capacity(window_starts.len());
+
+    for &window_start in &window_starts {
+        if window_start != current_start {
+            let next_end = (window_start + win_size).min(seq_len);
+            for &pattern in &pattern_indices[current_start..window_start.min(current_end)] {
+                counts[pattern] -= 1;
+            }
+            // The new window is `[window_start, next_end)`. When windows
+            // overlap (`window_start <= current_end`, the common case
+            // since Siscan requires `step_size < win_size`), only the
+            // truly-new tail `[current_end, next_end)` needs adding, since
+            // `[window_start, current_end)` is already counted. But when
+            // there's a gap between windows (`window_start > current_end`,
+            // possible if this function is ever called directly with
+            // `step_size >= win_size`, bypassing `Siscan.validate_options`'s
+            // `step_size < win_size` check), naively adding from
+            // `current_end` would double-count the untouched gap
+            // `[current_end, window_start)` as if it were part of the new
+            // window. Starting the add range from
+            // `window_start.max(current_end)` handles both cases correctly.
+            for &pattern in &pattern_indices[window_start.max(current_end)..next_end] {
+                counts[pattern] += 1;
+            }
+            current_start = window_start;
+            current_end = next_end;
+        }
+
+        let (pat_z, sum_z) = zscores_from_counts(&counts);
+        pattern_values.push(pat_z);
+        sum_values.push(sum_z);
+        window_bounds.push((window_start, current_end - 1));
+    }
+
+    (pattern_values, sum_values, window_bounds)
 }
 
 #[pyfunction]
@@ -317,80 +400,23 @@ pub fn siscan_window_zscores(
     // `analytic_null_moments` rather than by permutation sampling.
     _permutations: usize,
     _seed: u64,
-) -> PyResult<(Vec<f64>, Vec<f64>)> {
-    if align_len == 0 || win_size == 0 || step_size == 0 {
-        return Ok((vec![], vec![]));
+) -> PyResult<(Vec<f64>, Vec<f64>, Vec<usize>, usize)> {
+    let (pattern_values, sum_values, window_bounds) =
+        compute_window_zscores_dense(seq0, seq1, seq2, out, align_len, win_size, step_size);
+    let num_windows = pattern_values.len();
+    let mut pattern_flat = vec![0.0; num_windows * 15];
+    let mut sum_flat = vec![0.0; num_windows * 9];
+    let mut bounds_flat = Vec::with_capacity(num_windows * 2);
+    for window_index in 0..num_windows {
+        pattern_flat[window_index * 15..window_index * 15 + 15]
+            .copy_from_slice(&pattern_values[window_index]);
+        sum_flat[window_index * 9..window_index * 9 + 9]
+            .copy_from_slice(&sum_values[window_index]);
+        let (start, end) = window_bounds[window_index];
+        bounds_flat.push(start);
+        bounds_flat.push(end);
     }
-    let seq_len = align_len
-        .min(seq0.len())
-        .min(seq1.len())
-        .min(seq2.len())
-        .min(out.len());
-    let window_results: Vec<(usize, [f64; 15], [f64; 9])> = (0..seq_len)
-        .step_by(step_size)
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .filter_map(|window| {
-            let win_end = (window + win_size).min(seq_len);
-            let center = (window + window + win_size) / 2;
-            if center >= align_len || window >= win_end {
-                return None;
-            }
-
-            let mut true_counts = [0usize; 15];
-            for idx in window..win_end {
-                add_pattern_count(&mut true_counts, seq0[idx], seq1[idx], seq2[idx], out[idx]);
-            }
-            let true_sums = siscan_sum_pattern_counts(&true_counts);
-
-            // Exact analytic null-distribution moments (see
-            // `analytic_null_moments`'s doc comment for the full
-            // derivation) replace what used to be a `permutations`-sample
-            // per-window Monte Carlo estimate (previously the dominant
-            // cost of a full Siscan run: ~34s of a ~81s full-methods run
-            // on a real 20-sequence/2688bp alignment with default
-            // win_size=200/scan_perm_num=100 settings, from up to
-            // `permutations * win_size` per-column Fisher-Yates shuffles
-            // per window). `permutations`/`seed` are accepted for
-            // API/config-file compatibility (config files may still
-            // specify `scan_perm_num`) but no longer drive any sampling;
-            // the result is now both exact (zero Monte Carlo noise) and
-            // O(win_size) instead of O(permutations * win_size).
-            let (pat_mean, pat_var, sum_mean, sum_var) = analytic_null_moments(&true_counts);
-            let mut pat_z = [0.0; 15];
-            let mut sum_z = [0.0; 9];
-            for i in 0..15 {
-                let sd = pat_var[i].sqrt();
-                if sd != 0.0 {
-                    pat_z[i] = (true_counts[i] as f64 - pat_mean[i]) / sd;
-                }
-            }
-            for i in 0..9 {
-                let sd = sum_var[i].sqrt();
-                if sd != 0.0 {
-                    sum_z[i] = (true_sums[i] as f64 - sum_mean[i]) / sd;
-                }
-            }
-            Some((center, pat_z, sum_z))
-        })
-        .collect();
-
-    // Flat, row-major (align_len x 15) / (align_len x 9) buffers instead of
-    // `Vec<Vec<f64>>`: this codebase has no PyO3 `numpy` crate dependency
-    // (so there's no zero-copy array transfer either way), but converting a
-    // single flat `Vec<f64>` to a numpy array on the Python side (then
-    // reshaping) is measurably cheaper than converting a `Vec<Vec<f64>>`
-    // (nested Python lists), since numpy can bulk-copy a flat sequence
-    // instead of iterating per-row sub-lists. Profiling on a real
-    // 20-sequence/2688bp alignment (1140 triplets) found the nested-list
-    // `np.asarray` conversion in `Siscan.execute` costing ~2.3s.
-    let mut pattern_values = vec![0.0; align_len * 15];
-    let mut sum_values = vec![0.0; align_len * 9];
-    for (center, pat_z, sum_z) in window_results {
-        pattern_values[center * 15..center * 15 + 15].copy_from_slice(&pat_z);
-        sum_values[center * 9..center * 9 + 9].copy_from_slice(&sum_z);
-    }
-    Ok((pattern_values, sum_values))
+    Ok((pattern_flat, sum_flat, bounds_flat, num_windows))
 }
 
 
@@ -434,65 +460,7 @@ fn get_ps(signal: usize, ind: usize, lr: usize) -> (bool, usize) {
     }
 }
 
-/// Serial (non-Rayon) equivalent of the per-window loop inside
-/// `siscan_window_zscores`, used by `siscan_scan_all` where parallelism
-/// instead happens across triplets at the outer level (nesting Rayon
-/// parallel iterators here would add overhead without benefit, and risks
-/// oversubscription). Identical semantics: `pattern_values[i]`/
-/// `sum_values[i]` are all-zero except at each window's center position.
-fn compute_window_zscores_serial(
-    seq0: &[u8],
-    seq1: &[u8],
-    seq2: &[u8],
-    out: &[u8],
-    align_len: usize,
-    win_size: usize,
-    step_size: usize,
-) -> (Vec<[f64; 15]>, Vec<[f64; 9]>) {
-    let mut pattern_values = vec![[0.0f64; 15]; align_len];
-    let mut sum_values = vec![[0.0f64; 9]; align_len];
-    if align_len == 0 || win_size == 0 || step_size == 0 {
-        return (pattern_values, sum_values);
-    }
-    let seq_len = align_len
-        .min(seq0.len())
-        .min(seq1.len())
-        .min(seq2.len())
-        .min(out.len());
-    let mut window = 0usize;
-    while window < seq_len {
-        let win_end = (window + win_size).min(seq_len);
-        let center = (window + window + win_size) / 2;
-        if center < align_len && window < win_end {
-            let mut true_counts = [0usize; 15];
-            for idx in window..win_end {
-                add_pattern_count(&mut true_counts, seq0[idx], seq1[idx], seq2[idx], out[idx]);
-            }
-            let true_sums = siscan_sum_pattern_counts(&true_counts);
-            let (pat_mean, pat_var, sum_mean, sum_var) = analytic_null_moments(&true_counts);
-            let mut pat_z = [0.0f64; 15];
-            let mut sum_z = [0.0f64; 9];
-            for i in 0..15 {
-                let sd = pat_var[i].sqrt();
-                if sd != 0.0 {
-                    pat_z[i] = (true_counts[i] as f64 - pat_mean[i]) / sd;
-                }
-            }
-            for i in 0..9 {
-                let sd = sum_var[i].sqrt();
-                if sd != 0.0 {
-                    sum_z[i] = (true_sums[i] as f64 - sum_mean[i]) / sd;
-                }
-            }
-            pattern_values[center] = pat_z;
-            sum_values[center] = sum_z;
-        }
-        window += step_size;
-    }
-    (pattern_values, sum_values)
-}
-
-/// Builds `seq_1_2`/`seq_1_3`/`seq_2_3` (each `align_len` entries of 4
+/// Builds `seq_1_2`/`seq_1_3`/`seq_2_3` (each `num_windows` entries of 4
 /// z-scores), matching `Siscan.execute`'s numpy column-selection exactly:
 /// `[pattern[2], pattern[7], sum[0], sum[3]]` etc.
 fn build_seq_arrays(
@@ -513,38 +481,21 @@ fn build_seq_arrays(
     (seq_1_2, seq_1_3, seq_2_3)
 }
 
-/// Equivalent of `Siscan.find_interval`. Returns `(start, end)` as
-/// `(usize, i64)` since `end` can legitimately be `-1` (a degenerate/empty
-/// interval, when the very first position already fails the
-/// `maj[end][ps] and close[end][ps]` truthiness check) -- callers must
-/// check `end >= start as i64` before treating the interval as valid (see
-/// `find_signal`).
+/// Equivalent of `Siscan.find_interval` over dense, per-window-index scan
+/// results.
 fn find_interval(
     ind: usize,
     maj: &[[f64; 4]],
     close: &[[f64; 4]],
     ps: usize,
     z_cut: f64,
-) -> (usize, i64) {
+) -> (usize, usize) {
     let maj_len = maj.len();
     let mut end = ind;
-    loop {
-        if end >= maj_len {
-            break;
-        }
-        let m = maj[end][ps];
-        let c = close[end][ps];
-        if m != 0.0 && c != 0.0 {
-            if m > c && m > z_cut {
-                end += 1;
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
+    while end < maj_len && maj[end][ps] > close[end][ps] && maj[end][ps] > z_cut {
+        end += 1;
     }
-    (ind, end as i64 - 1)
+    (ind, end - 1)
 }
 
 type Interval = (usize, usize, usize, (bool, usize));
@@ -565,26 +516,22 @@ fn find_signal(
         let mut ind = 0usize;
         while ind < close_len {
             let value = maj1[ind][ps];
-            if value != 0.0 && value > close[ind][ps] && value > z_cut_find_signal {
+            if value > close[ind][ps] && value > z_cut_find_signal {
                 let (start, new) = find_interval(ind, maj1, close, ps, z_cut_find_interval);
-                if new >= start as i64 {
-                    let ps_fin = get_ps(signal, 0, ps);
-                    m1_intervals.push((start, new as usize, signal, ps_fin));
-                    ind = new as usize;
-                }
+                let ps_fin = get_ps(signal, 0, ps);
+                m1_intervals.push((start, new, signal, ps_fin));
+                ind = new;
             }
             ind += 1;
         }
         let mut ind2 = 0usize;
         while ind2 < close_len {
             let value = maj2[ind2][ps];
-            if value != 0.0 && value > close[ind2][ps] && value > z_cut_find_signal {
+            if value > close[ind2][ps] && value > z_cut_find_signal {
                 let (start2, new2) = find_interval(ind2, maj2, close, ps, z_cut_find_interval);
-                if new2 >= start2 as i64 {
-                    let ps_fin = get_ps(signal, 1, ps);
-                    m2_intervals.push((start2, new2 as usize, signal, ps_fin));
-                    ind2 = new2 as usize;
-                }
+                let ps_fin = get_ps(signal, 1, ps);
+                m2_intervals.push((start2, new2, signal, ps_fin));
+                ind2 = new2;
             }
             ind2 += 1;
         }
@@ -612,47 +559,6 @@ fn adjust_nt_r(eq1: &[u8], eq2: &[u8], diff: &[u8], mut start: usize, end: usize
         start -= 1;
     }
     start
-}
-
-/// Equivalent of the analytic z-score `Siscan.shuffle` computes, but for
-/// ALL 15 pattern + 9 sum categories at once, over the FULL (not
-/// interval-sliced) `x`/`y`/`z`/`out` sequences.
-///
-/// `Siscan.execute` calls `self.shuffle(x, y, z, out, lr)` with the same,
-/// full-length `x`/`y`/`z`/`out` for every interval found within a given
-/// triplet (only `lr`, which of the 24 categories, varies) -- `start`/
-/// `end` are used only to refine the reported boundaries via
-/// `adjust_nt_f`/`adjust_nt_r`, never to slice the sequences fed into
-/// `shuffle` itself. This is a pre-existing behavior/quirk of the Python
-/// implementation (see the `#TODO find a way to not calculate all
-/// numbers...` comment on `Siscan.shuffle` and the `#TODO make sequence d
-/// an outgroup...` comment in `Siscan.execute`), faithfully preserved here
-/// rather than "fixed", and it means all 24 z-scores can be computed ONCE
-/// per triplet (not once per interval) and looked up by `(is_pattern,
-/// idx)` per interval, which is what this function does.
-fn full_zscores(x: &[u8], y: &[u8], z: &[u8], out: &[u8]) -> ([f64; 15], [f64; 9]) {
-    let len = x.len().min(y.len()).min(z.len()).min(out.len());
-    let mut counts = [0usize; 15];
-    for i in 0..len {
-        add_pattern_count(&mut counts, x[i], y[i], z[i], out[i]);
-    }
-    let sums = siscan_sum_pattern_counts(&counts);
-    let (pat_mean, pat_var, sum_mean, sum_var) = analytic_null_moments(&counts);
-    let mut pat_z = [f64::NAN; 15];
-    let mut sum_z = [f64::NAN; 9];
-    for i in 0..15 {
-        let sd = pat_var[i].sqrt();
-        if sd != 0.0 {
-            pat_z[i] = (counts[i] as f64 - pat_mean[i]) / sd;
-        }
-    }
-    for i in 0..9 {
-        let sd = sum_var[i].sqrt();
-        if sd != 0.0 {
-            sum_z[i] = (sums[i] as f64 - sum_mean[i]) / sd;
-        }
-    }
-    (pat_z, sum_z)
 }
 
 /// Bulk, all-triplets Siscan scan: see the module comment above this
@@ -686,16 +592,10 @@ fn full_zscores(x: &[u8], y: &[u8], z: &[u8], out: &[u8]) -> ([f64; 15], [f64; 9
 /// recombinant assignment (including its exact first-occurrence-wins tie
 /// break order: pair `(i, j)`, then `(i, k)`, then `(j, k)`).
 ///
-/// `z_cut_find_signal`/`z_cut_find_interval` are the two distinct
-/// Bonferroni-corrected z-score cutoffs `Siscan.find_signal`/
-/// `find_interval` each compute via `_z_cut_for_num_windows` (using
-/// `align_len // step_size` and `align_len // win_size` respectively --
-/// these differ, this mirrors existing behavior exactly), passed in
-/// pre-computed via Python's `scipy.stats.norm.ppf` rather than
-/// recomputed via `statrs`'s inverse CDF here, to guarantee bit-for-bit
-/// agreement with the existing implementation rather than risking a tiny
-/// divergence from the two libraries using different rational
-/// approximations.
+/// `z_cut_find_signal`/`z_cut_find_interval` are the Bonferroni-corrected
+/// z-score cutoffs computed in Python from the configured `max_pvalue` and
+/// dense window count, passed in pre-computed via Python's
+/// `scipy.stats.norm.ppf` rather than recomputed via `statrs` here.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 pub fn siscan_scan_all(
@@ -709,16 +609,12 @@ pub fn siscan_scan_all(
     step_size: usize,
     z_cut_find_signal: f64,
     z_cut_find_interval: f64,
+    threshold: f64,
 ) -> PyResult<Vec<(String, (String, String), usize, usize, f64)>> {
     let n = seqs.len();
     if n < 3 || align_len == 0 || win_size == 0 || step_size == 0 {
         return Ok(vec![]);
     }
-
-    // Matches Python's `len(range(0, align_len, step_size))`, used for the
-    // final Bonferroni-style significance threshold in `Siscan.execute`.
-    let num_windows = (align_len + step_size - 1) / step_size;
-    let threshold = 0.05 / num_windows as f64;
 
     let mut triplets = Vec::new();
     for i in 0..n {
@@ -758,18 +654,7 @@ pub fn siscan_scan_all(
 /// `find_interval`/`adjust_nt_f`/`adjust_nt_r`/`shuffle`/`get_ps`/
 /// `common.find_parent`) equivalent for a single triplet `(i, j, k)`,
 /// factored out of `siscan_scan_all`'s parallel loop so it can also be
-/// called directly (with an arbitrary `threshold`, not just the real
-/// hardcoded `0.05`-derived one) from tests -- see
-/// `bulk_scan_tests::scan_one_triplet_matches_python_execute_with_a_permissive_threshold`,
-/// which validates this against a real Python `Siscan.execute` run with
-/// its own final significance check patched out, since the real
-/// (`threshold = 0.05 / num_windows`) path turned out to essentially never
-/// accept anything on every real/synthetic dataset tried during
-/// development (a pre-existing property of this method's design --
-/// `Siscan.shuffle` computing its z-score over the FULL sequence rather
-/// than the refined interval, see `full_zscores`'s doc comment -- not a
-/// new bug), making the real threshold useless for exercising this
-/// function's accept/reject path in a test.
+/// called directly from tests.
 #[allow(clippy::too_many_arguments)]
 fn scan_one_triplet(
     i: usize,
@@ -802,8 +687,8 @@ fn scan_one_triplet(
         .map(|pos| source[outgroup_perm[pos].min(source.len().saturating_sub(1))])
         .collect();
 
-    let (pattern_values, sum_values) =
-        compute_window_zscores_serial(seq_i, seq_j, seq_k, &out, align_len, win_size, step_size);
+    let (pattern_values, sum_values, window_bounds) =
+        compute_window_zscores_dense(seq_i, seq_j, seq_k, &out, align_len, win_size, step_size);
     let (seq_1_2, seq_1_3, seq_2_3) = build_seq_arrays(&pattern_values, &sum_values);
 
     // Tree-distance-based parent/recombinant assignment, mirroring
@@ -833,7 +718,6 @@ fn scan_one_triplet(
         1 => (seq_i, seq_k, seq_j),
         _ => (seq_i, seq_j, seq_k),
     };
-    let (pat_z, sum_z) = full_zscores(eq1, eq2, diff, &out);
 
     let parent1_name = names[parent_a].clone();
     let parent2_name = names[parent_b].clone();
@@ -843,12 +727,21 @@ fn scan_one_triplet(
     for (start, end, _signal, (is_pattern, idx)) in
         m1_intervals.into_iter().chain(m2_intervals.into_iter())
     {
-        let new_start = adjust_nt_f(eq1, eq2, diff, start, end);
-        let new_end = adjust_nt_r(eq1, eq2, diff, end, new_start);
+        let window_start = window_bounds[start].0;
+        let window_end = window_bounds[end].1;
+        let new_start = adjust_nt_f(eq1, eq2, diff, window_start, window_end);
+        let new_end = adjust_nt_r(eq1, eq2, diff, window_end, new_start);
         if new_end == new_start {
             continue;
         }
-        let z = if is_pattern { pat_z[idx] } else { sum_z[idx] };
+        let z = zscore_for_slice(
+            &eq1[new_start..=new_end],
+            &eq2[new_start..=new_end],
+            &diff[new_start..=new_end],
+            &out[new_start..=new_end],
+            is_pattern,
+            idx,
+        );
         if z.is_nan() {
             continue;
         }
@@ -872,15 +765,9 @@ mod bulk_scan_tests {
 
     /// Cross-validated against a direct call to the Python
     /// `Siscan.find_signal` with the identical hand-crafted `close`/
-    /// `maj1`/`maj2` arrays (see this session's validation notes): Python
-    /// returned `m1=[(2, 5, 1, (True, 4))]`, `m2=[(10, 12, 1, (True, 7))]`
-    /// for `signal=1`, `z_cut=1.5` on these inputs. Exercises: a genuine
-    /// multi-position interval in both `maj1` and `maj2`, the
-    /// degenerate/empty-interval discard path (position 8: `maj1=3.0` but
-    /// `close=0.0`, so the interval is found-but-discarded, not appended
-    /// and not causing an infinite loop), and the strict-inequality tie
-    /// rule (position 15: `maj1 == close == 2.0` must NOT count as
-    /// significant).
+    /// `maj1`/`maj2` arrays: dense windows make `close == 0.0` a valid
+    /// comparison point rather than a "missing center" sentinel, so the
+    /// singleton window at position 8 remains a real interval.
     #[test]
     fn find_signal_matches_python_on_crafted_inputs() {
         let n = 20;
@@ -906,7 +793,7 @@ mod bulk_scan_tests {
         let z_cut = 1.5;
         let (m1, m2) = find_signal(&close, &maj1, &maj2, 1, z_cut, z_cut);
 
-        assert_eq!(m1, vec![(2, 5, 1, (true, 4))]);
+        assert_eq!(m1, vec![(2, 5, 1, (true, 4)), (8, 8, 1, (true, 4))]);
         assert_eq!(m2, vec![(10, 12, 1, (true, 7))]);
     }
 
@@ -945,16 +832,73 @@ mod bulk_scan_tests {
     }
 
     #[test]
-    fn find_interval_discards_degenerate_interval_without_hanging() {
-        // Regression test for the exact-analytic-z-score-exposed infinite
-        // loop bug fixed in openrdp/siscan.py's find_signal/find_interval
-        // this session: when `close[ind][ps] == 0.0` exactly, the interval
-        // must come back as `end < start` (degenerate) so callers can
-        // discard it, not loop forever re-finding the same one.
+    fn find_interval_accepts_zero_close_values_on_dense_windows() {
         let close = vec![[0.0f64; 4]; 3];
         let maj = vec![[3.0f64, 0.0, 0.0, 0.0]; 3];
         let (start, end) = find_interval(0, &maj, &close, 0, 1.5);
-        assert_eq!(start, 0);
-        assert!(end < start as i64, "expected a degenerate interval, got end={end}");
+        assert_eq!((start, end), (0, 2));
+    }
+
+    #[test]
+    fn dense_window_scan_keeps_compact_bounds() {
+        let seq0 = b"AGCTACTG";
+        let seq1 = b"CGCTTGGT";
+        let seq2 = b"GTGAAGGA";
+        let out = b"TCTGCAAG";
+        let (pattern_values, sum_values, bounds) =
+            compute_window_zscores_dense(seq0, seq1, seq2, out, 8, 4, 2);
+        assert_eq!(pattern_values.len(), 4);
+        assert_eq!(sum_values.len(), 4);
+        assert_eq!(bounds, vec![(0, 3), (2, 5), (4, 7), (6, 7)]);
+    }
+
+    /// Regression test for a real bug in the rolling window update: when
+    /// `step_size > win_size` (non-overlapping windows with a gap between
+    /// them -- e.g. the existing `tests/test_siscan.py` fixture
+    /// `Siscan(align=..., win_size=1)` combined with the default
+    /// `step_size=20`, which bypasses `Siscan.validate_options`'s
+    /// `step_size < win_size` check since it's constructed without
+    /// `settings`), the incremental add-range used to start unconditionally
+    /// at `current_end`, which silently included the untouched gap
+    /// `[current_end, window_start)` in the new window's counts. Verified
+    /// by brute-force recomputing each window's pattern counts from
+    /// scratch (recomputing is always correct, just O(seq_len) per window
+    /// instead of amortized O(1)) and comparing against the rolling
+    /// window's output.
+    #[test]
+    fn dense_window_scan_handles_step_larger_than_window() {
+        let seq0 = b"AGCTACTGACACTGCATGACGTACGTACGT";
+        let seq1 = b"CACTTGGTACCTACCTGAGTGTACCATGGT";
+        let seq2 = b"GTGAAGGAACGTTGGCTGTGGTGTGTGGGT";
+        let out = b"TCTGCAAGACAGTAGCATCGTAACTCGACT";
+        let align_len = seq0.len();
+        let win_size = 3;
+        let step_size = 8; // > win_size: exercises the gap case
+        let (pattern_values, sum_values, bounds) =
+            compute_window_zscores_dense(seq0, seq1, seq2, out, align_len, win_size, step_size);
+
+        for (idx, &(start, end)) in bounds.iter().enumerate() {
+            let mut brute_counts = [0usize; 15];
+            for i in start..=end {
+                add_pattern_count(&mut brute_counts, seq0[i], seq1[i], seq2[i], out[i]);
+            }
+            let (brute_pat_z, brute_sum_z) = zscores_from_counts(&brute_counts);
+            for k in 0..15 {
+                assert!(
+                    (pattern_values[idx][k] - brute_pat_z[k]).abs() < 1e-9,
+                    "pattern z-score mismatch at window {idx} ({start},{end}) pattern {k}: rolling={} brute={}",
+                    pattern_values[idx][k],
+                    brute_pat_z[k]
+                );
+            }
+            for k in 0..9 {
+                assert!(
+                    (sum_values[idx][k] - brute_sum_z[k]).abs() < 1e-9,
+                    "sum z-score mismatch at window {idx} ({start},{end}) sum {k}: rolling={} brute={}",
+                    sum_values[idx][k],
+                    brute_sum_z[k]
+                );
+            }
+        }
     }
 }

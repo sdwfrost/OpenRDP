@@ -10,13 +10,15 @@ class node:
     """
     node class for UPGMA tree
     """
-    def __init__(self, name=None, left=None, right=None, dist=0, p_dist=0, terminal=True):
+    def __init__(self, name=None, left=None, right=None, dist=0, p_dist=0, terminal=True, size=1):
         self.left = left
         self.right = right
         self.name = name
         self.dist = dist
         self.p_dist = p_dist # distance from parent node to this node
         self.terminal = terminal # is terminal branch 
+        self.size = size # number of leaf sequences in this cluster, used for UPGMA's
+                          # size-weighted distance averaging (see `recalculate_dist`)
 
         
 def merge_breakpoints(raw_results):
@@ -43,21 +45,27 @@ def merge_breakpoints(raw_results):
         results_dict[key].append(raw_results[i][2:])
 
     # Merge any locations that overlap - eg [1, 5] and [3, 7] would become [1, 7]
-    for key in results_dict:
+    # Sort each recombinant's regions by start (then end) and do a single linear scan,
+    # extending the last merged region whenever the next one overlaps it. This is the
+    # standard "merge overlapping intervals" algorithm (mirroring the Rust
+    # `merge_breakpoints_numeric` this falls back from) and is immune to the previous
+    # implementation's bug: it mutated `results_dict[key]` while iterating over the same
+    # list (via `.remove()` inside a `for region in results_dict[key]:` loop), which could
+    # both skip elements and, depending on processing order, fail to transitively merge a
+    # chain like [1, 3], [3, 5], [5, 7] into a single [1, 7] region.
+    for key, regions in results_dict.items():
+        sorted_regions = sorted(regions, key=lambda region: (region[0], region[1]))
         merged_regions = []
-        for region in results_dict[key]:
+        for region in sorted_regions:
             region = list(region)
-            old_regions = list(results_dict[key])
-            for region2 in old_regions:
-                start = region[0]
-                end = region[1]
-                start2 = region2[0]
-                end2 = region2[1]
-                if start <= start2 <= end or start <= end2 <= end:
-                    region[0] = min(start, start2)
-                    region[1] = max(end, end2)
-                    results_dict[key].remove(region2)
-            merged_regions.append(region)
+            # Regions are sorted by start, so an overlapping region can only extend the
+            # last merged region's end (its start and p-value -- taken from whichever
+            # region started the merged group -- never need to change). This matches the
+            # Rust `merge_breakpoints_numeric` this falls back from exactly.
+            if merged_regions and region[0] <= merged_regions[-1][1]:
+                merged_regions[-1][1] = max(merged_regions[-1][1], region[1])
+            else:
+                merged_regions.append(region)
 
         # Output the results
         for region in merged_regions:
@@ -69,6 +77,7 @@ def merge_breakpoints(raw_results):
             results.append((rec_name, parents, start, end, p_value))
 
     return results
+
 
 
 def read_fasta(handle):
@@ -110,18 +119,40 @@ def read_fasta(handle):
 def calculate_chi2(c_table):
     """
     Computes the chi-squared value and returns the chi-squared and p-value if the difference is significant
-    :param c_table: a 2x2 contingency table
-    :return: a tuple containing the chi-squared value and p-value
+    :param c_table: a 2x2 (or Chimaera/MaxChi's 3x3-with-marginals) contingency table
+    :return: a tuple containing the chi-squared value and p-value, or (None, None) if the
+        table is degenerate (any expected frequency would be zero, making the test undefined)
+
+    A chi-squared test is only defined when every expected frequency (row_sum * col_sum /
+    total) is non-zero, i.e. when neither region is empty and neither outcome (e.g.
+    match/mismatch) is completely absent overall. The previous guard,
+    ``(c_table[0][0] > 0 and c_table[0][1] > 0) or (c_table[1][0] > 0 and c_table[1][1] > 0)``,
+    checked raw cell counts instead of margins: it let genuinely degenerate tables (e.g. an
+    empty row, ``[[5, 5], [0, 0]]``) through to scipy, which then raises an uncaught
+    ``ValueError`` ("zero element" in the expected frequencies); and it wrongly rejected
+    valid, highly significant tables such as ``[[0, 5], [5, 0]]`` (perfect discordance
+    between the two rows), silently discarding real signal.
     """
-    # Compute chi-squared value if the expected frequencies are valid
-    if (c_table[0][0] > 0 and c_table[0][1] > 0) or (c_table[1][0] > 0 and c_table[1][1] > 0):
+    row0_sum = c_table[0][0] + c_table[0][1]
+    row1_sum = c_table[1][0] + c_table[1][1]
+    col0_sum = c_table[0][0] + c_table[1][0]
+    col1_sum = c_table[0][1] + c_table[1][1]
+    if row0_sum == 0 or row1_sum == 0 or col0_sum == 0 or col1_sum == 0:
+        return None, None
 
-        chi2, p_value, _, _ = chi2_contingency(c_table)
-
-        # Record only significant events
-        return chi2, p_value
-
-    return None, None
+    # `c_table` may carry a 3rd row/column of precomputed marginal totals (as produced by
+    # Chimaera/MaxChi's own `compute_contingency_table`); feeding that padded shape
+    # directly to scipy makes it treat the marginals as independent categories and report 4
+    # degrees of freedom instead of the correct 1 for what is really a 2x2 table. Passing
+    # only the real 2x2 sub-table fixes the p-value's degrees of freedom, but scipy also
+    # silently applies Yates' continuity correction by default for a literal 2x2 shape
+    # (unlike the padded 3x3 shape, which bypasses it) -- `correction=False` keeps the
+    # chi-squared statistic itself numerically identical to the previous behavior (which
+    # callers such as Chimaera/MaxChi's window scans actually consume), while only the
+    # (previously unused) degrees of freedom used to derive `p_value` is corrected.
+    table_2x2 = [[c_table[0][0], c_table[0][1]], [c_table[1][0], c_table[1][1]]]
+    chi2, p_value, _, _ = chi2_contingency(table_2x2, correction=False)
+    return chi2, p_value
 
 
 def reduce_to_unique_seqs(aln):
@@ -200,29 +231,39 @@ def print_tree(n, indent=0):
     if n.left: print_tree(n.left, indent + 1)
     if n.right: print_tree(n.right, indent + 1)
 
-def recalculate_dist(matrix, pos1, pos2):
+def recalculate_dist(matrix, pos1, pos2, sizes=None):
     """
     Recalculate the distance matrix after merging two clusters.
 
     Parameters:
     matrix (np.ndarray): Pairwise distance matrix.
     pos1 (int): Index of the first cluster
-    pos2 (int): Index of the second cluster 
+    pos2 (int): Index of the second cluster
+    sizes (list, optional): Leaf counts parallel to matrix's rows/columns. When
+        provided, the distance from the merged cluster to every other cluster is the
+        UPGMA size-weighted average (weighted by each merged cluster's leaf count)
+        rather than a plain, unweighted average of the two old distances -- the latter
+        is WPGMA, a different (and here unintended) clustering method that silently
+        biases the tree once any cluster becomes compound. Defaults to treating every
+        cluster as size 1, which reduces to the original unweighted average.
 
     Returns:
     np.ndarray: Updated distance matrix.
     """
+    if sizes is None:
+        sizes = [1] * len(matrix)
     if pos1 > pos2:
         pos1, pos2 = pos2, pos1
     # Create a copy of the distance matrix
     new_dist_mat = matrix.copy()
+    size1, size2 = sizes[pos1], sizes[pos2]
 
     # Update distances for the merged cluster
     for i in range(len(matrix)):
         if i != pos1 and i != pos2:
             dist1 = matrix[pos1, i]
             dist2 = matrix[pos2, i]
-            avg = (dist1 + dist2) / 2
+            avg = (size1 * dist1 + size2 * dist2) / (size1 + size2)
             new_dist_mat[pos1, i] = avg
             new_dist_mat[i, pos1] = avg
     # Remove the row and column corresponding to pos2
@@ -230,12 +271,18 @@ def recalculate_dist(matrix, pos1, pos2):
     new_dist_mat = np.delete(new_dist_mat, pos2, axis=1)
     return new_dist_mat
 
-def upgma(headers, matrix):
+def upgma(headers, matrix, sizes=None):
     """
     headers: list of node objects
     matrix: numpy 2D array of distances
+    sizes: parallel list of cluster leaf counts, threaded through the recursion so each
+        merge's distance to the remaining clusters is properly size-weighted (true
+        UPGMA). Defaults to each header's own `.size` (all 1 for a fresh leaf-only tree).
     Returns: root node of the tree
     """
+    if sizes is None:
+        sizes = [h.size for h in headers]
+
     if len(headers) == 1:
         return headers[0], matrix
 
@@ -245,9 +292,11 @@ def upgma(headers, matrix):
     b_len = smallest / 2
 
     id1, id2 = headers[x], headers[y]
+    new_size = sizes[x] + sizes[y]
 
     # Create new node
-    new = node(name=f"{id1.name};{id2.name}", left=id1, right=id2, dist=b_len, terminal=False)
+    new = node(name=f"{id1.name};{id2.name}", left=id1, right=id2, dist=b_len, terminal=False,
+               size=new_size)
     id1.p_dist = b_len - id1.dist
     id2.p_dist = b_len - id2.dist
 
@@ -255,10 +304,13 @@ def upgma(headers, matrix):
     headers[x] = new
     headers.pop(y)
 
-    # Update distance matrix
-    new_matrix = recalculate_dist(matrix, x, y)
+    # Update distance matrix (uses the pre-merge sizes) then update the size bookkeeping
+    # to match, mirroring how `headers`/`matrix` are updated above.
+    new_matrix = recalculate_dist(matrix, x, y, sizes)
+    sizes[x] = new_size
+    sizes.pop(y)
 
-    return upgma(headers, new_matrix)        
+    return upgma(headers, new_matrix, sizes)        
     
 def find_min(matrix):
     smallest = np.inf
@@ -335,23 +387,31 @@ def identify_recombinant(trp, aln_pos):
                 downstream_dists[i].append(jc_distance(trp.sequences[i][aln_pos[1]: trp.sequences.shape[1]],
                                                        trp.sequences[j][aln_pos[1]: trp.sequences.shape[1]]))
 
-    # Calculate Pearson's correlation coefficient for 2 lists
-    r_coeff = [0, 0, 0]
-    if all_items_equal(upstream_dists[0]) or all_items_equal(downstream_dists[0]):
-        r_coeff[0] = float('NaN')
-    elif all_items_equal(upstream_dists[1]) or all_items_equal(downstream_dists[1]):
-        r_coeff[1] = float('NaN')
-    elif all_items_equal(upstream_dists[2]) or all_items_equal(downstream_dists[2]):
-        r_coeff[2] = float('NaN')
+    # Calculate Pearson's correlation coefficient for each candidate "recombinant" index
+    # independently. The previous elif-chain only ever evaluated ONE index (whichever
+    # first failed the all-equal check) and then skipped the `else` branch entirely,
+    # leaving the other two indices at the literal default `0` instead of their own real
+    # correlation -- silently discarding valid signal whenever more than one index was
+    # degenerate, or even when only the first-checked index was.
+    r_coeff = [float('nan'), float('nan'), float('nan')]
+    for i in range(3):
+        if all_items_equal(upstream_dists[i]) or all_items_equal(downstream_dists[i]):
+            continue
+        r_coeff[i], _ = pearsonr(upstream_dists[i], downstream_dists[i])
 
-    else:
-        r_coeff[0], _ = pearsonr(upstream_dists[0], downstream_dists[0])
-        r_coeff[1], _ = pearsonr(upstream_dists[1], downstream_dists[1])
-        r_coeff[2], _ = pearsonr(upstream_dists[2], downstream_dists[2])
-
-    # Most likely recombinant sequence is sequence with lowest coefficient
+    # Most likely recombinant sequence is the sequence with the lowest coefficient.
+    # np.argmin does not skip NaNs: once any NaN is present, ordinary "<" comparisons
+    # against it are always False, so it "freezes" on the first NaN's index regardless of
+    # whether a smaller real value appears later in the array. np.nanargmin ignores NaNs
+    # and finds the true minimum among the real values; it raises ValueError only when
+    # every index is NaN (all three correlations undefined), in which case there is no
+    # statistically meaningful choice and we fall back to the first sequence.
     trp_names = copy.copy(trp.names)
-    rec_name = trp_names.pop(np.argmin(r_coeff))
+    try:
+        best_idx = np.nanargmin(r_coeff)
+    except ValueError:
+        best_idx = 0
+    rec_name = trp_names.pop(best_idx)
     p_names = trp_names
 
     return rec_name, p_names
@@ -385,6 +445,20 @@ class TripletGenerator:
 
     def __next__(self):
         return self.next()
+
+    def skip(self):
+        """
+        Advance past one combination without building the (relatively
+        expensive, since it computes site indices via `backend.triplet_site_indices`
+        and two more site-classification passes -- see `Triplet.__init__`)
+        `Triplet` object. Used by the MPI code path in `Scanner.run_scans` so that
+        ranks don't redundantly pay the full per-triplet construction cost for
+        triplets owned by OTHER ranks (`Triplet` construction was previously
+        unconditional in the shared `for trp_count, triplet in enumerate(triplets):`
+        loop, so every rank built every triplet even though `trp_count % nprocs ==
+        my_rank` then discarded all but its own 1/nprocs share of them).
+        """
+        next(self.combinations)
 
     def next(self):
         idxs = next(self.combinations)
@@ -480,6 +554,15 @@ class Triplet:
         """
         Sets the size (can be fixed or variable) of the sliding window
         :param offset: the step size
+
+        Note: Chimaera/MaxChi's own `execute()` no longer call this method -- each computes
+        its own local, offset-free variable window size instead (see `get_window_size` in
+        chimaera.py/maxchi.py). It is kept, and its crash risks fixed, for its existing
+        public-API test coverage: the `frac_var_sites` branch divided by each polymorphic
+        site's own column index without guarding a leading site at column 0 (raising
+        ZeroDivisionError), and could loop forever when there are no polymorphic sites at
+        all (or only a column-0 site) since nothing would ever advance `frac`. Both are
+        now guarded without changing the output for any previously-computable input.
         """
         # Fixed window length
         if fixed_win_size:
@@ -491,9 +574,9 @@ class Triplet:
                 return round(0.75 * len(self.poly_sites))
 
             elif num_var_sites:
-                curr = 0
-                while curr < num_var_sites - 1:
-                    curr += 1
+                if not self.poly_sites:
+                    return offset
+                curr = min(num_var_sites - 1, len(self.poly_sites) - 1)
                 return self.poly_sites[curr] + offset
 
             # User specified proportion of variable sites
@@ -501,7 +584,15 @@ class Triplet:
                 num_var_sites = 1
                 frac = 0
                 while frac < frac_var_sites:
+                    progressed = False
                     for var_site in self.poly_sites:
+                        if var_site == 0:
+                            continue
                         frac = num_var_sites / var_site
                         num_var_sites += 1
+                        progressed = True
+                    if not progressed:
+                        # No polymorphic site (list empty, or every site is at column 0)
+                        # can ever advance `frac`; stop instead of looping forever.
+                        break
                 return round(frac * num_var_sites)

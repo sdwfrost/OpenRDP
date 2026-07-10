@@ -51,9 +51,19 @@ pub fn bootscan_distance_replicates(
     query_rows: Vec<Vec<u8>>,
     ref_rows: Vec<Vec<u8>>,
     index_sets: Vec<Vec<usize>>,
-) -> PyResult<Vec<Vec<f64>>> {
-    Ok(index_sets
+) -> PyResult<(Vec<f64>, usize, usize)> {
+    let num_replicates = index_sets.len();
+    let num_pairs = if !ref_rows.is_empty() {
+        query_rows.len() * ref_rows.len()
+    } else {
+        query_rows.len() * query_rows.len().saturating_sub(1) / 2
+    };
+    let flat = index_sets
         .into_par_iter()
         .map(|indices| bootscan_distances_internal(&query_rows, &ref_rows, &indices))
-        .collect())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect();
+    Ok((flat, num_replicates, num_pairs))
 }

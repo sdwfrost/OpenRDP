@@ -10,6 +10,26 @@ from openrdp.common import TripletGenerator, read_fasta, merge_breakpoints
 
 
 class TestChimaera(unittest.TestCase):
+    @staticmethod
+    def _synthetic_alignment(with_terminal_gap_sites=False):
+        recombinant = list('AAAAAAAAGGGGGGGG')
+        parent_a = list('AAAAAAAAAAAAAAAA')
+        parent_b = list('GGGGGGGGGGGGGGGG')
+
+        if with_terminal_gap_sites:
+            recombinant[-2:] = ['-', '-']
+            parent_a[-2:] = ['-', '-']
+
+        names = ['R', 'A', 'B']
+        align = np.array([recombinant, parent_a, parent_b])
+        return names, align
+
+    @staticmethod
+    def _synthetic_triplet(with_terminal_gap_sites=False):
+        names, align = TestChimaera._synthetic_alignment(with_terminal_gap_sites)
+        triplet = next(iter(TripletGenerator(align, names)))
+        return names, align, triplet
+
     def setUp(self):
         # Set up test example
         test_settings = {'max_pvalue': '1.0', 'win_size': '5', 'strip_gaps': 'False',
@@ -48,18 +68,21 @@ class TestChimaera(unittest.TestCase):
         self.hiv_triplets = [trp for trp in TripletGenerator(self.hiv_align, names)]
 
     def test_set_and_validate_options(self):
+        self.assertEqual(1.0, self.test_short.max_pvalue)
         self.assertEqual(5, self.test_short.win_size)
         self.assertEqual(False, self.test_short.strip_gaps)
         self.assertEqual(True, self.test_short.fixed_win_size)
         self.assertEqual(5, self.test_short.num_var_sites)
         self.assertEqual(0.1, self.test_short.frac_var_sites)
 
+        self.assertEqual(0.05, self.test_long.max_pvalue)
         self.assertEqual(40, self.test_long.win_size)
         self.assertEqual(False, self.test_long.strip_gaps)
         self.assertEqual(True, self.test_long.fixed_win_size)
         self.assertEqual(70, self.test_long.num_var_sites)
         self.assertEqual(0.1, self.test_long.frac_var_sites)
 
+        self.assertEqual(0.05, self.test_hiv.max_pvalue)
         self.assertEqual(False, self.test_hiv.strip_gaps)
         self.assertEqual(True, self.test_hiv.fixed_win_size)
         self.assertEqual(60, self.test_hiv.num_var_sites)
@@ -242,60 +265,140 @@ class TestChimaera(unittest.TestCase):
             self.assertEqual(expected[:4], observed[:4])
             self.assertAlmostEqual(expected[4], observed[4])
 
-    # def test_execute_short(self):
-    #     expected = [('A', ('B', 'C'), 0, 11, 0.8556951983876534),
-    #                 ('A', ('B', 'D'), 1, 9, 0.8556951983876534),
-    #                 ('A', ('B', 'E'), 3, 11, 0.8556951983876534),
-    #                 ('A', ('C', 'D'), 1, 9, 0.8556951983876534),
-    #                 ('A', ('C', 'E'), 4, 12, 0.8556951983876534),
-    #                 ('A', ('D', 'E'), 1, 11, 0.8556951983876534),
-    #                 ('B', ('C', 'D'), 1, 15, 0.8556951983876534),
-    #                 ('B', ('D', 'E'), 1, 10, 0.8556951983876534),
-    #                 ('C', ('B', 'D'), 3, 11, 0.8556951983876534),
-    #                 ('E', ('A', 'D'), 3, 11, 0.8556951983876534)]
-    #     for trp in self.short_triplets:
-    #         self.test_short.execute(trp)
-    #     result = merge_breakpoints(self.test_short.raw_results)
-    #     self.assertEqual(expected, result)
+    def test_execute_synthetic_event_is_non_empty(self):
+        names, align, triplet = self._synthetic_triplet()
+        settings = {'max_pvalue': '1.0', 'win_size': '10', 'strip_gaps': 'False',
+                    'fixed_win_size': 'True', 'num_var_sites': '10', 'frac_var_sites': '0.1'}
+        method = Chimaera(align, settings=settings)
 
-    # def test_execute_long(self):
-    #     expected = [('Test1 ', ('Test2', 'Test4'), 99, 142, 0.01174095674176845),
-    #                 ('Test1 ', ('Test3', 'Test4'), 192, 235, 0.02047438504938101),
-    #                 ('Test2', ('Test1 ', 'Test3'), 243, 286, 0.0018132288986577026),
-    #                 ('Test2', ('Test3', 'Test4'), 176, 219, 0.0019834358538684586)]
-    #     for trp in self.long_triplets:
-    #         self.test_long.execute(trp)
-    #     result = merge_breakpoints(self.test_long.raw_results)
-    #     self.assertEqual(expected, result)
+        original = backend.HAS_RUST
+        try:
+            backend.HAS_RUST = False
+            method.execute(triplet)
+        finally:
+            backend.HAS_RUST = original
 
-    # def test_execute_hiv(self):
-    #     self.maxDiff = None
-    #     expected = [('B', ('07_BC', 'C'), 150, 210, 7.72722639263188e-08),
-    #                 ('B', ('07_BC', 'C'), 326, 384, 0.0001118857269439367),
-    #                 ('B', ('07_BC', 'C'), 403, 520, 2.6235181749165126e-07),
-    #                 ('B', ('07_BC', 'C'), 978, 1031, 0.010181534711170576),
-    #                 ('B', ('07_BC', 'C'), 1760, 1813, 0.04154873114149176),
-    #                 ('B', ('07_BC', 'C'), 1985, 2038, 0.01735126523666451),
-    #                 ('B', ('07_BC', 'C'), 2245, 2298, 0.036092176952611674),
-    #                 ('B', ('07_BC', 'C'), 3071, 3124, 3.221473917412952e-05),
-    #                 ('B', ('07_BC', 'C'), 3673, 3778, 0.04499874628000287),
-    #                 ('B', ('07_BC', 'C'), 3959, 4012, 0.008660655610568911),
-    #                 ('B', ('07_BC', 'C'), 4264, 4317, 0.021266969405618293),
-    #                 ('B', ('07_BC', 'C'), 4838, 4891, 0.026839498926228344),
-    #                 ('B', ('07_BC', 'C'), 5111, 5238, 0.04926030700200055),
-    #                 ('B', ('07_BC', 'C'), 5909, 5964, 0.0007511156049633134),
-    #                 ('B', ('07_BC', 'C'), 6451, 6504, 0.04926030700200055),
-    #                 ('C', ('07_BC', 'B'), 611, 675, 0.0014988494708724491)]
-    #     for trp in self.hiv_triplets:
-    #         self.test_hiv.execute(trp)
-    #     result = merge_breakpoints(self.test_hiv.raw_results)
+        self.assertTrue(method.raw_results)
+        event = [
+            result for result in method.raw_results
+            if result[0] == names[0] and set(result[1]) == {names[1], names[2]}
+        ]
+        self.assertTrue(event)
+        rec_name, parents, start, end, pvalue = event[0]
+        self.assertEqual(names[0], rec_name)
+        self.assertEqual({names[1], names[2]}, set(parents))
+        self.assertLessEqual(start, 8)
+        self.assertGreaterEqual(end, 8)
+        self.assertGreaterEqual(float(pvalue), 0.0)
+        self.assertLessEqual(float(pvalue), 1.0)
 
-    #     for index, exp_tuple in enumerate(expected):
-    #         self.assertEqual(exp_tuple[0], result[index][0])
-    #         self.assertEqual(exp_tuple[1], result[index][1])
-    #         self.assertEqual(exp_tuple[2], result[index][2])
-    #         self.assertEqual(exp_tuple[3], result[index][3])
-    #         self.assertAlmostEqual(exp_tuple[4], result[index][4])
+    def test_execute_strip_gaps_matches_gapless_alignment(self):
+        _, gapped_align, gapped_triplet = self._synthetic_triplet(with_terminal_gap_sites=True)
+        gapless_names, gapless_align = self._synthetic_alignment(with_terminal_gap_sites=False)
+        gapless_align = gapless_align[:, :-2]
+        gapless_triplet = next(iter(TripletGenerator(gapless_align, gapless_names)))
+        gapped_settings = {'max_pvalue': '1.0', 'win_size': '10', 'strip_gaps': 'True',
+                           'fixed_win_size': 'True', 'num_var_sites': '10', 'frac_var_sites': '0.1'}
+        gapless_settings = {'max_pvalue': '1.0', 'win_size': '10', 'strip_gaps': 'False',
+                            'fixed_win_size': 'True', 'num_var_sites': '10', 'frac_var_sites': '0.1'}
+        gapped_method = Chimaera(gapped_align, settings=gapped_settings)
+        gapless_method = Chimaera(gapless_align, settings=gapless_settings)
+
+        original = backend.HAS_RUST
+        try:
+            backend.HAS_RUST = False
+            gapped_method.execute(gapped_triplet)
+            gapless_method.execute(gapless_triplet)
+        finally:
+            backend.HAS_RUST = original
+
+        self.assertTrue(gapped_method.raw_results)
+        self.assertEqual(gapless_method.raw_results, gapped_method.raw_results)
+
+    def test_execute_synthetic_rust_matches_python_fallback(self):
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+
+        _, align, triplet = self._synthetic_triplet()
+        settings = {'max_pvalue': '1.0', 'win_size': '10', 'strip_gaps': 'False',
+                    'fixed_win_size': 'True', 'num_var_sites': '10', 'frac_var_sites': '0.1'}
+        rust_method = Chimaera(align, settings=settings)
+        python_method = Chimaera(align, settings=settings)
+
+        original = backend.HAS_RUST
+        try:
+            backend.HAS_RUST = True
+            rust_method.execute(triplet)
+            backend.HAS_RUST = False
+            python_method.execute(triplet)
+        finally:
+            backend.HAS_RUST = original
+
+        self.assertEqual(len(python_method.raw_results), len(rust_method.raw_results))
+        for expected, observed in zip(python_method.raw_results, rust_method.raw_results):
+            self.assertEqual(expected[:4], observed[:4])
+            self.assertAlmostEqual(expected[4], observed[4], delta=2e-5)
+
+    def test_execute_strip_gaps_rust_matches_python_fallback(self):
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+
+        _, align, triplet = self._synthetic_triplet(with_terminal_gap_sites=True)
+        settings = {'max_pvalue': '1.0', 'win_size': '10', 'strip_gaps': 'True',
+                    'fixed_win_size': 'True', 'num_var_sites': '10', 'frac_var_sites': '0.1'}
+        rust_method = Chimaera(align, settings=settings)
+        python_method = Chimaera(align, settings=settings)
+
+        original = backend.HAS_RUST
+        try:
+            backend.HAS_RUST = True
+            rust_method.execute(triplet)
+            backend.HAS_RUST = False
+            python_method.execute(triplet)
+        finally:
+            backend.HAS_RUST = original
+
+        self.assertEqual(len(python_method.raw_results), len(rust_method.raw_results))
+        for expected, observed in zip(python_method.raw_results, rust_method.raw_results):
+            self.assertEqual(expected[:4], observed[:4])
+            self.assertAlmostEqual(expected[4], observed[4])
+
+    def test_execute_all_matches_per_triplet_loop(self):
+        """
+        `Chimaera.execute_all` (bulk, all-triplets Rust scan) must produce
+        results identical to calling `execute` once per triplet in
+        `TripletGenerator` order -- both paths ultimately call the same
+        `chimaera_execute_core` Rust function per triplet, so any
+        divergence would indicate a bug in the bulk port's triplet
+        indexing/filtering, not a genuine algorithmic difference.
+        """
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+
+        fixtures = [
+            ('short.fasta', {'max_pvalue': '1.0', 'win_size': '5', 'strip_gaps': 'False',
+                              'fixed_win_size': 'True', 'num_var_sites': '5', 'frac_var_sites': '0.1'}),
+            ('long.fasta', {'max_pvalue': '0.5', 'win_size': '40', 'strip_gaps': 'False',
+                             'fixed_win_size': 'True', 'num_var_sites': '70', 'frac_var_sites': '0.1'}),
+        ]
+        for filename, settings in fixtures:
+            with self.subTest(fixture=filename):
+                path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+                with open(path) as handle:
+                    names, seqs = read_fasta(handle)
+                align = np.array(list(map(list, seqs)))
+
+                per_triplet = Chimaera(align, settings=settings)
+                for triplet in TripletGenerator(align, names):
+                    per_triplet.execute(triplet, fail=20)
+
+                bulk = Chimaera(align, settings=settings)
+                self.assertTrue(bulk.execute_all(names, fail=20))
+
+                self.assertEqual(len(per_triplet.raw_results), len(bulk.raw_results))
+                for expected, actual in zip(per_triplet.raw_results, bulk.raw_results):
+                    self.assertEqual(expected[:4], actual[:4])
+                    self.assertAlmostEqual(expected[4], actual[4])
 
 
 if __name__ == '__main__':

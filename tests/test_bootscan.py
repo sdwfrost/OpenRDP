@@ -1,8 +1,9 @@
 import unittest
 import numpy as np
 import os
+import math
 
-from openrdp.bootscan import Bootscan
+from openrdp.bootscan import Bootscan, _binomial_tail_probability
 from openrdp.common import TripletGenerator, read_fasta
 
 
@@ -115,6 +116,31 @@ class TestBootscan(unittest.TestCase):
         result = self.test_short.merge_breakpoints()
         self.assertEqual(expected, result)
 
+    def test_binomial_tail_probability_matches_exact_oracle(self):
+        m, n, p = 3, 4, 0.5
+        exact = sum(math.comb(n, i) * (p ** i) * ((1 - p) ** (n - i)) for i in range(m, n + 1))
+        old_formula = sum(math.comb(n, i) * (p ** n) * ((1 - p) ** (n - i)) for i in range(m, n))
+        observed = _binomial_tail_probability(m, n, p)
+
+        self.assertAlmostEqual(exact, observed)
+        self.assertNotAlmostEqual(old_formula, observed)
+
+    def test_merge_breakpoints_merges_overlap_chains_without_duplicates(self):
+        self.test_short.raw_results = [
+            ('R', ('B', 'A'), 1, 5, 0.3),
+            ('R', ('A', 'B'), 4, 7, 0.1),
+            ('R', ('A', 'B'), 6, 9, 0.2),
+            ('R', ('A', 'C'), 10, 12, 0.3),
+        ]
+
+        self.assertEqual(
+            [
+                ('R', ('A', 'B'), 1, 9, 0.1),
+                ('R', ('A', 'C'), 10, 12, 0.3),
+            ],
+            self.test_short.merge_breakpoints(),
+        )
+
     def test_execute_in_memory_matches_hdf5_execute(self):
         """
         `scan_in_memory`/`execute_in_memory` (the fast, single-process path
@@ -145,11 +171,21 @@ class TestBootscan(unittest.TestCase):
         self.assertEqual(hdf5_results, in_memory_results)
 
     def test_execute_long(self):
-        expected = [('Test3', ('X', 'Z'), 730, 765, 1.73491446724953e-06),
-                    ('Test4', ('X', 'Z'), 740, 765, 9.437118236855462e-05),
-                    ('X', ('Test3', 'Z'), 730, 765, 9.367208339129307e-07),
-                    ('X', ('Test4', 'Z'), 675, 720, 1.5115935397493984e-08),
-                    ('X', ('Test4', 'Z'), 740, 765, 5.2804433825752494e-05)]
+        # This fixture was regenerated after fixing a ref-mode `groupings`
+        # indexing bug in bootscan.py (see _execute_core): the old expected
+        # value, ('X', ('Test4', 'Z'), 675, 720, ...), flagged 'X' -- one of
+        # the *reference* sequences (long_ref.fasta contains W, X, Y, Z) --
+        # as the recombinant. That is semantically impossible in ref-mode:
+        # only the query (one of Test1-4) can ever be the recombinant, since
+        # the 2 reference sequences are the fixed comparison points and are
+        # never bootstrap-compared to each other (no bc_support is computed
+        # for them). The buggy `groupings = ((0, 2), (0, 1))` had a second
+        # entry, (0, 1), that was a tautology given only 2 possible support
+        # types exist in ref-mode, spuriously flagging the first reference
+        # sequence as a recombinant candidate on every qualifying window.
+        # With the fix (single grouping `((0, 1),)`), no spurious hits
+        # remain, and this fixture's true result is an empty list.
+        expected = []
 
         triplets = TripletGenerator(self.long_align, self.long_names,
                                     ref_align=self.long_align_r,
@@ -163,62 +199,17 @@ class TestBootscan(unittest.TestCase):
         self.assertEqual(expected, result)
 
     def test_execute_hiv(self):
-        expected = [('07_BC', ('D', 'N'), 100, 120, 0.00016114151306454187),
-                    ('07_BC', ('D', 'N'), 3160, 3280, 1.4586284458472912e-22),
-                    ('07_BC', ('D', 'S'), 2620, 2640, 0.00025015518522769983),
-                    ('07_BC', ('N', 'S'), 4360, 4440, 1.1667614687407776e-15),
-                    ('07_BC', ('N', 'S'), 4660, 4720, 6.312989816179018e-12),
-                    ('07_BC', ('N', 'S'), 9280, 9480, 4.6500240269794654e-38),
-                    ('B', ('D', 'S'), 3140, 3160, 0.00013997256729398025),
-                    ('B', ('N', 'S'), 100, 380, 2.9824013149713373e-57),
-                    ('B', ('N', 'S'), 4320, 4440, 5.954071357483814e-25),
-                    ('B', ('N', 'S'), 9280, 9320, 8.412429127473016e-09),
-                    ('C', ('D', 'N'), 2380, 2420, 1.1791230407234805e-08),
-                    ('C', ('D', 'N'), 3100, 3180, 1.383495576011244e-16),
-                    ('C', ('D', 'S'), 100, 520, 2.793409139743792e-80),
-                    ('C', ('N', 'S'), 100, 520, 1.3590882600633376e-87),
-                    ('C', ('N', 'S'), 4660, 4720, 3.89452313462667e-13),
-                    ('N', ('07_BC', 'D'), 100, 120, 7.520513397326917e-05),
-                    ('N', ('07_BC', 'D'), 2580, 2780, 2.8791612866906664e-40),
-                    ('N', ('07_BC', 'D'), 3160, 3280, 1.8860642064252807e-24),
-                    ('N', ('07_BC', 'D'), 5720, 5760, 1.0720513377765889e-08),
-                    ('N', ('B', 'D'), 2560, 2760, 1.6234709623492166e-41),
-                    ('N', ('B', 'D'), 5720, 5780, 5.672929964152092e-13),
-                    ('N', ('C', 'D'), 2260, 2320, 2.3535865109390173e-13),
-                    ('N', ('C', 'D'), 2380, 2420, 3.813185790775642e-09),
-                    ('N', ('C', 'D'), 2580, 2780, 8.128006333945175e-43),
-                    ('N', ('C', 'D'), 3100, 3180, 1.4562505126128584e-17),
-                    ('N', ('C', 'D'), 3380, 3440, 2.359210432384063e-13),
-                    ('N', ('C', 'D'), 5720, 5760, 3.730560757117383e-09),
-                    ('S', ('07_BC', 'D'), 200, 260, 3.3155881292017493e-12),
-                    ('S', ('07_BC', 'D'), 2440, 2460, 0.00014762333622517739),
-                    ('S', ('07_BC', 'D'), 2620, 2640, 0.00014928767923392047),
-                    ('S', ('07_BC', 'D'), 2720, 2860, 1.655014400145567e-27),
-                    ('S', ('07_BC', 'D'), 8980, 9020, 1.7807125485396365e-08),
-                    ('S', ('07_BC', 'N'), 2380, 2420, 1.900931099651363e-08),
-                    ('S', ('07_BC', 'N'), 4360, 4440, 3.6143528228750244e-16),
-                    ('S', ('07_BC', 'N'), 4660, 4720, 2.6212253934166467e-12),
-                    ('S', ('07_BC', 'N'), 7860, 7920, 2.6101345853328927e-12),
-                    ('S', ('07_BC', 'N'), 9220, 9240, 0.00013777059147130943),
-                    ('S', ('07_BC', 'N'), 9280, 9480, 2.4835731919843983e-39),
-                    ('S', ('B', 'D'), 2420, 2540, 1.2876461299158767e-24),
-                    ('S', ('B', 'D'), 2720, 2860, 1.9318586489806678e-28),
-                    ('S', ('B', 'D'), 3140, 3160, 7.42886926467165e-05),
-                    ('S', ('B', 'D'), 7780, 7840, 1.3261014181654642e-12),
-                    ('S', ('B', 'N'), 100, 380, 2.2843135345822994e-56),
-                    ('S', ('B', 'N'), 760, 780, 0.00010570179471101761),
-                    ('S', ('B', 'N'), 2380, 2420, 1.1251083327190903e-08),
-                    ('S', ('B', 'N'), 4320, 4440, 1.4247950821532858e-24),
-                    ('S', ('B', 'N'), 9280, 9320, 1.1252450518809409e-08),
-                    ('S', ('C', 'D'), 100, 520, 2.4486956382105278e-83),
-                    ('S', ('C', 'D'), 7760, 7820, 1.5717953289914837e-12),
-                    ('S', ('C', 'D'), 8960, 9120, 3.3584820710809566e-32),
-                    ('S', ('C', 'N'), 100, 520, 1.2769009576191455e-83),
-                    ('S', ('C', 'N'), 2400, 2420, 9.241898245445688e-05),
-                    ('S', ('C', 'N'), 4660, 4720, 1.4388016130345007e-12),
-                    ('S', ('C', 'N'), 4760, 4880, 2.070177779166641e-24),
-                    ('S', ('C', 'N'), 6640, 6660, 0.00011279847560181696),
-                    ('S', ('C', 'N'), 9080, 9100, 0.00011250132041173031)]
+        # This fixture was regenerated after fixing a ref-mode `groupings`
+        # indexing bug in bootscan.py (see test_execute_long's comment for
+        # the full explanation). The old expected values all had 'N' or 'S'
+        # -- the *reference* sequences (CRF_07_ref.fasta contains S, N, D)
+        # -- as the recombinant, which is semantically impossible in
+        # ref-mode. The corrected values below always have a query sequence
+        # (B, C, or 07_BC) as the recombinant and both reference sequences
+        # as parents, as expected.
+        expected = [('07_BC', ('D', 'S'), 200, 260, 0.046331255979775804),
+                    ('B', ('D', 'S'), 2420, 2540, 0.007061837877627979),
+                    ('C', ('N', 'S'), 9080, 9100, 0.04172972510212637)]
 
         triplets = TripletGenerator(self.hiv_align, self.hiv_names,
                                     ref_align=self.hiv_align_r,

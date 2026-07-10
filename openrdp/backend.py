@@ -178,7 +178,7 @@ def triplet_site_indices(sequences):
     )
 
 
-def maxchi_execute(triplet, win_size, fail):
+def maxchi_execute(triplet, win_size, fail, max_pvalue=0.05, strip_gaps=False):
     if not HAS_RUST:
         return None
     raw_results = _rust.maxchi_execute(
@@ -188,6 +188,8 @@ def maxchi_execute(triplet, win_size, fail):
         list(map(int, triplet.poly_sites)),
         int(win_size),
         int(fail),
+        float(max_pvalue),
+        bool(strip_gaps),
     )
     names = triplet.names
     return [
@@ -202,7 +204,7 @@ def maxchi_execute(triplet, win_size, fail):
     ]
 
 
-def chimaera_execute(triplet, win_size, fail):
+def chimaera_execute(triplet, win_size, max_pvalue, strip_gaps, fail):
     if not HAS_RUST:
         return None
     raw_results = _rust.chimaera_execute(
@@ -210,8 +212,9 @@ def chimaera_execute(triplet, win_size, fail):
         _as_bytes(triplet.sequences[1]),
         _as_bytes(triplet.sequences[2]),
         list(map(int, triplet.info_sites)),
-        list(map(int, triplet.poly_sites)),
         int(win_size),
+        float(max_pvalue),
+        bool(strip_gaps),
         int(fail),
     )
     names = triplet.names
@@ -242,11 +245,11 @@ def siscan_shuffle_zscore(parent1, parent2, recombinant, out, ps_ind, permutatio
     )
 
 
-def siscan_window_zscores(sequences, out, align_len, win_size, step_size, permutations, seed):
+def siscan_window_scan_dense(sequences, out, align_len, win_size, step_size, permutations, seed):
     if not HAS_RUST:
         return None
     align_len = int(align_len)
-    pattern_flat, sum_flat = _rust.siscan_window_zscores(
+    pattern_flat, sum_flat, bounds_flat, num_windows = _rust.siscan_window_zscores(
         _as_bytes(sequences[0]),
         _as_bytes(sequences[1]),
         _as_bytes(sequences[2]),
@@ -257,23 +260,35 @@ def siscan_window_zscores(sequences, out, align_len, win_size, step_size, permut
         int(permutations),
         int(seed),
     )
+    pattern_values = np.asarray(pattern_flat, dtype=float).reshape(num_windows, 15)
+    sum_values = np.asarray(sum_flat, dtype=float).reshape(num_windows, 9)
+    window_bounds = np.asarray(bounds_flat, dtype=int).reshape(num_windows, 2)
+    return pattern_values, sum_values, window_bounds
+
+
+def siscan_window_zscores(sequences, out, align_len, win_size, step_size, permutations, seed):
+    dense_scores = siscan_window_scan_dense(
+        sequences, out, align_len, win_size, step_size, permutations, seed
+    )
+    if dense_scores is None:
+        return None
+    align_len = int(align_len)
     if align_len == 0:
         return np.empty((0, 15)), np.empty((0, 9))
-    # Reshape the flat (align_len * 15) / (align_len * 9) buffers Rust
-    # returns into 2D numpy arrays here: converting a single flat Vec<f64>
-    # to a numpy array (then reshaping, an O(1) view operation) is
-    # measurably cheaper than converting a `Vec<Vec<f64>>` (nested Python
-    # lists) would be, since numpy can bulk-copy a flat sequence instead of
-    # iterating per-row sub-lists -- see src/siscan.rs's
-    # `siscan_window_zscores` doc comment for the profiling that motivated
-    # this.
-    pattern_values = np.asarray(pattern_flat, dtype=float).reshape(align_len, 15)
-    sum_values = np.asarray(sum_flat, dtype=float).reshape(align_len, 9)
+    dense_pattern_values, dense_sum_values, window_bounds = dense_scores
+    pattern_values = np.zeros((align_len, 15), dtype=float)
+    sum_values = np.zeros((align_len, 9), dtype=float)
+    for window_index, (start, _end) in enumerate(window_bounds):
+        center = (int(start) + int(start) + int(win_size)) // 2
+        if center >= align_len:
+            continue
+        pattern_values[center] = dense_pattern_values[window_index]
+        sum_values[center] = dense_sum_values[window_index]
     return pattern_values, sum_values
 
 
 def siscan_scan_all(names, sequences, align_len, tree_dist, outgroup_seq_idx, outgroup_perm,
-                     win_size, step_size, z_cut_find_signal, z_cut_find_interval):
+                     win_size, step_size, z_cut_find_signal, z_cut_find_interval, final_threshold):
     """
     Bulk, all-triplets Siscan scan (see `siscan_scan_all`'s doc comment in
     src/siscan.rs for the full rationale/derivation): takes the WHOLE
@@ -300,6 +315,70 @@ def siscan_scan_all(names, sequences, align_len, tree_dist, outgroup_seq_idx, ou
         int(step_size),
         float(z_cut_find_signal),
         float(z_cut_find_interval),
+        float(final_threshold),
+    )
+
+
+def rdp_execute_all(names, sequences, win_size, min_id, max_id, max_pvalues):
+    """
+    Bulk, all-triplets RDP scan (see `rdp_execute_all`'s doc comment in
+    src/rdp.rs for the full rationale/derivation): takes the WHOLE
+    alignment and internally generates every `C(n, 3)` triplet
+    combination, parallelized with Rayon across all of them in one call,
+    instead of `RdpMethod.execute` being called once per triplet from a
+    Python loop.
+
+    Returns `None` if the Rust extension isn't available (no Python
+    fallback is implemented for this bulk path -- callers should fall
+    back to the existing per-triplet `RdpMethod.execute` loop instead).
+    """
+    if not HAS_RUST:
+        return None
+    return _rust.rdp_execute_all(
+        list(names),
+        [_as_bytes(seq) for seq in sequences],
+        int(win_size),
+        float(min_id),
+        float(max_id),
+        float(max_pvalues),
+    )
+
+
+def maxchi_execute_all(names, sequences, win_size, fail, max_pvalue, strip_gaps):
+    """
+    Bulk, all-triplets MaxChi scan; see `rdp_execute_all` above and
+    `maxchi_execute_all`'s doc comment in src/maxchi.rs. Only implements
+    the fixed-window-size variant, matching `MaxChi.execute`'s own
+    `fixed_win_size`-gated Rust fast path.
+    """
+    if not HAS_RUST:
+        return None
+    return _rust.maxchi_execute_all(
+        list(names),
+        [_as_bytes(seq) for seq in sequences],
+        int(win_size),
+        int(fail),
+        float(max_pvalue),
+        bool(strip_gaps),
+    )
+
+
+def chimaera_execute_all(names, sequences, win_size, max_pvalue, strip_gaps, fail):
+    """
+    Bulk, all-triplets Chimaera scan; see `rdp_execute_all` above and
+    `chimaera_execute_all`'s doc comment in src/chimaera.rs. Only
+    implements the fixed-window-size variant, matching `Chimaera.execute`'s
+    own `fixed_win_size`-gated Rust fast path.
+    """
+    if not HAS_RUST:
+        return None
+    return _rust.chimaera_execute_all(
+        list(names),
+        [_as_bytes(seq) for seq in sequences],
+        int(win_size),
+        float(max_pvalue),
+        bool(strip_gaps),
+        int(fail),
     )
 
 
@@ -317,7 +396,10 @@ def bootscan_distance_replicates(query_window, ref_window, rand_index_sets):
     query_rows = [_as_bytes(row) for row in query_window]
     ref_rows = [] if ref_window is None else [_as_bytes(row) for row in ref_window]
     index_sets = [list(map(int, indices)) for indices in rand_index_sets]
-    return _rust.bootscan_distance_replicates(query_rows, ref_rows, index_sets)
+    flat_values, num_replicates, num_pairs = _rust.bootscan_distance_replicates(
+        query_rows, ref_rows, index_sets
+    )
+    return np.asarray(flat_values, dtype=float).reshape(num_replicates, num_pairs)
 
 
 def geneconv_scan(names, seqs, gscale, ignore_indels, min_length, min_poly, min_score,

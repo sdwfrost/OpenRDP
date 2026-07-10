@@ -5,7 +5,7 @@ import numpy as np
 
 from openrdp import backend
 from openrdp.common import TripletGenerator, read_fasta, merge_breakpoints, Triplet
-from openrdp.rdp import RdpMethod
+from openrdp.rdp import RdpMethod, _region_pvalue
 
 
 class TestRdpMethod(unittest.TestCase):
@@ -150,6 +150,46 @@ class TestRdpMethod(unittest.TestCase):
             self.assertEqual(expected[:4], observed[:4])
             self.assertAlmostEqual(expected[4], observed[4])
 
+    def test_region_pvalue_uses_called_region_and_full_background(self):
+        pvalue = _region_pvalue(
+            np.array(list("AAAAAAAAAA")),
+            np.array(list("CCCCCCCCCC")),
+            np.array(list("GGGGGGAAAA")),
+            6,
+            10,
+            10,
+        )
+        self.assertAlmostEqual(0.64, pvalue)
+
+    def test_invalid_max_identity_resets_max_not_min(self):
+        settings = {
+            'max_pvalue': '0.05',
+            'reference_sequence': 'None',
+            'window_size': '6',
+            'min_identity': '20',
+            'max_identity': '101',
+        }
+        method = RdpMethod(self.short_align, settings=settings)
+        self.assertEqual(20, method.min_id)
+        self.assertEqual(100, method.max_id)
+
+    def test_reference_mode_uses_query_reference_test_count(self):
+        method = RdpMethod(
+            self.short_align[:1],
+            settings={
+                'max_pvalue': '0.05',
+                'reference_sequence': 'None',
+                'window_size': '6',
+                'min_identity': '0',
+                'max_identity': '100',
+            },
+            ref_align=self.short_align[1:],
+        )
+        self.assertEqual(
+            self.short_align[1:].shape[0] * (self.short_align[1:].shape[0] - 1) // 2,
+            method.total_triplets,
+        )
+
     # def test_execute_short(self):
     #     expected = [('A', ('B', 'E'), 11, 14, 2.682960024379628),
     #                 ('A', ('C', 'D'), 1, 5, 0.8385930543740799),
@@ -183,6 +223,43 @@ class TestRdpMethod(unittest.TestCase):
     #         self.test_hiv.execute(trp)
     #     result = merge_breakpoints(self.test_hiv.raw_results, self.test_hiv.max_pvalues)
     #     self.assertEqual(expected, result)
+
+    def test_execute_all_matches_per_triplet_loop(self):
+        """
+        `RdpMethod.execute_all` (bulk, all-triplets Rust scan) must produce
+        results identical to calling `execute` once per triplet in
+        `TripletGenerator` order -- both paths ultimately call the same
+        `rdp_execute_core` Rust function per triplet, so any divergence
+        would indicate a bug in the bulk port's triplet indexing/filtering,
+        not a genuine algorithmic difference.
+        """
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+
+        fixtures = [
+            ('short.fasta', {'max_pvalue': '1.0', 'reference_sequence': 'None',
+                              'window_size': '6', 'min_identity': '0', 'max_identity': '100'}),
+            ('long.fasta', {'max_pvalue': '0.5', 'reference_sequence': 'None',
+                             'window_size': '40', 'min_identity': '0', 'max_identity': '100'}),
+        ]
+        for filename, settings in fixtures:
+            with self.subTest(fixture=filename):
+                path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+                with open(path) as handle:
+                    names, seqs = read_fasta(handle)
+                align = np.array(list(map(list, seqs)))
+
+                per_triplet = RdpMethod(align, settings=settings)
+                for triplet in TripletGenerator(align, names):
+                    per_triplet.execute(triplet)
+
+                bulk = RdpMethod(align, settings=settings)
+                self.assertTrue(bulk.execute_all(names))
+
+                self.assertEqual(len(per_triplet.raw_results), len(bulk.raw_results))
+                for expected, actual in zip(per_triplet.raw_results, bulk.raw_results):
+                    self.assertEqual(expected[:4], actual[:4])
+                    self.assertAlmostEqual(expected[4], actual[4])
 
 
 if __name__ == '__main__':

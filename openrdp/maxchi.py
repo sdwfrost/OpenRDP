@@ -1,9 +1,6 @@
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.stats import chi2 as chisq
-from scipy.stats import chi2_contingency
-
-import json
 
 from .common import calculate_chi2, identify_recombinant
 from . import backend
@@ -23,20 +20,18 @@ class MaxChi:
         if settings:
             self.set_options_from_config(settings)
             self.validate_options(align)
-
-        else: # pragma: no cover
-            self.align = align
-            self.raw_results = {}
-            self.max_pvalues = max_pvalue           
-            self.fixed_win_size = win_size
+        else:  # pragma: no cover
+            self.max_pvalues = abs(float(max_pvalue))
+            self.win_size = abs(int(win_size))
             self.strip_gaps = strip_gaps
-            self.fixed_win = fixed_win_size
+            self.fixed_win_size = fixed_win_size
             self.num_var_sites = num_var_sites
             self.frac_var_sites = frac_var_sites
 
-        # see issue #99
+        self.align = align
+        self.max_pvalue = self.max_pvalues
         if len(align[0]) < self.win_size:
-            win_size = len(align[0])
+            self.win_size = len(align[0])
 
         self.raw_results = []
         self.results = []
@@ -72,6 +67,10 @@ class MaxChi:
             print("Invalid option for 'win_size'.\nUsing default value (200) instead.")
             self.win_size = 200
 
+        if self.max_pvalues <= 0 or self.max_pvalues > 1:
+            print("Invalid option for 'max_pvalue'.\nUsing default value (0.05) instead.")
+            self.max_pvalues = 0.05
+
         if self.num_var_sites < 0:
             print("Invalid option for 'num_var_sites'.\nUsing default value (70) instead.")
             self.num_var_sites = 70
@@ -79,6 +78,26 @@ class MaxChi:
         if self.frac_var_sites > 1 or self.frac_var_sites < 0:
             print("Invalid option for 'frac_var_sites'.\nUsing default value (0.1) instead.")
             self.frac_var_sites = 0.1
+
+    def get_window_size(self, num_sites):
+        """
+        Determine the sliding window size for a pair, mirroring Chimaera's
+        get_window_size (see chimaera.py) so that fixed_win_size=False behaves
+        consistently across both methods.
+        """
+        if self.fixed_win_size:
+            win_size = self.win_size
+        elif num_sites > 1.5 * self.win_size:
+            win_size = round(0.75 * num_sites)
+        elif self.num_var_sites:
+            win_size = self.num_var_sites
+        else:
+            win_size = round(self.frac_var_sites * num_sites)
+
+        win_size = min(max(int(win_size), 0), num_sites)
+        if win_size % 2:
+            win_size -= 1
+        return max(win_size, 0)
 
     @staticmethod
     def get_window_positions(seq1, seq2, k, l, r):
@@ -110,170 +129,196 @@ class MaxChi:
         """
         return backend.maxchi_table(reg1_right, reg2_right, reg1_left, reg2_left)
 
+    @staticmethod
+    def _map_poly_boundary(poly_sites, index, seq_len):
+        if index <= 0:
+            return 0
+        if index >= len(poly_sites):
+            return seq_len
+        return int(poly_sites[index])
+
+    def _pair_sequences(self, triplet, i, j):
+        seq1 = np.array(triplet.poly_sites_align[i], copy=False)
+        seq2 = np.array(triplet.poly_sites_align[j], copy=False)
+        poly_sites = np.array(triplet.poly_sites, dtype=int)
+        if self.strip_gaps:
+            keep = (seq1 != '-') & (seq2 != '-')
+            seq1 = seq1[keep]
+            seq2 = seq2[keep]
+            poly_sites = poly_sites[keep]
+        return seq1, seq2, poly_sites
+
+    def _window_score(self, seq1, seq2, midpoint, left, right):
+        reg1_left, reg2_left, reg1_right, reg2_right = self.get_window_positions(seq1, seq2, midpoint, left, right)
+        c_table = self.compute_contingency_table(reg1_right, reg2_right, reg1_left, reg2_left)
+        chi2, _ = calculate_chi2(c_table)
+        return chi2
+
     def execute(self, triplet, fail=100):
         """
         Executes the MaxChi algorithm
         :param triplet: a triplet object
         """
-        rust_results = backend.maxchi_execute(triplet, self.win_size, fail)
+        rust_results = None
+        if self.fixed_win_size:
+            rust_results = backend.maxchi_execute(triplet, self.win_size, fail, self.max_pvalues, self.strip_gaps)
         if rust_results is not None:
             self.raw_results.extend(rust_results)
             return
 
         # 1. Sample two sequences
         pairs = ((0, 1), (1, 2), (2, 0))
-        chi2_values = [np.zeros(triplet.sequences.shape[1]) for _ in range(3)]
+        pair_data = [self._pair_sequences(triplet, i, j) for i, j in pairs]
+        chi2_values = [np.zeros(len(poly_sites), dtype=float) for _, _, poly_sites in pair_data]
+        # Variable window sizes need to be computed per-pair since each pair
+        # can have a different number of polymorphic sites (see get_window_size).
+        win_sizes = [self.get_window_size(len(poly_sites)) for _, _, poly_sites in pair_data]
+        num_tests = 0
 
-        for pair, (i, j) in enumerate(pairs):
-            seq1 = triplet.sequences[i]
-            seq2 = triplet.sequences[j]
+        for pair, (seq1, seq2, poly_sites) in enumerate(pair_data):
+            win_size = win_sizes[pair]
+            if win_size == 0 or len(poly_sites) <= win_size:
+                continue
 
-            # Initialize lists to map chi2 and p-values to window positions
-
-            # Slide along the sequences
-            k2 = int(self.win_size // 2) # using these variable names to be consistant with the original paper
-            l, r = 0, self.win_size
-            for k in range(self.win_size//2, triplet.poly_sites_align.shape[1] - self.win_size//2):
-
-                
+            # Slide along the reduced polymorphic-site sequences.
+            half_win_size = int(win_size // 2)
+            l, r = 0, win_size
+            for k in range(half_win_size, len(poly_sites) - half_win_size):
                 reg1_left, reg2_left, reg1_right, reg2_right = self.get_window_positions(seq1, seq2, k, l, r)
                 c_table = self.compute_contingency_table(reg1_right, reg2_right,
                                                          reg1_left, reg2_left)
 
-
                 # Compute chi-squared value
                 chi2, p_value = calculate_chi2(c_table)
                 if chi2 is not None and p_value is not None:
-                    # Insert p-values and chi2 values so they correspond to positions in the original alignment
-                    chi2_values[pair][triplet.poly_sites[k + k2]] = chi2  # centred window
+                    chi2_values[pair][k] = chi2
+                    num_tests += 1
 
                 l += 1
                 r += 1
 
-        # Smooth chi2-values
+        if num_tests == 0:
+            return
+
         for i, j in enumerate(chi2_values):
             chi2_values[i] = gaussian_filter1d(j, 1.5)
 
-        # p_values = gaussian_filter1d(p_values, 1.5)
-        # self.plot_chi2_values(chi2_values, p_values)
-
-        # method as according to Darren:
-        # 1. find highest peak amongst all three pairs
-        best = [0,0,0]
+        best = [0, 0.0, 0]
         for pair, values in enumerate(chi2_values):
             for pos, chi in enumerate(values):
                 if chi > best[1]:
                     best = [pair, chi, pos]
 
-        # 2. find optimized window of maxChi values by expanding and contracting the window and recalc Chi2 while counting fails
+        if best[1] <= 0 or chisq.sf(best[1], 1) >= self.max_pvalues / num_tests:
+            return
 
-        ##### problem outlined:
-        # assuming you have an array of integers, n, with a start index, k, and a left and right value index of the window. You have to expand and contract this window to get the max value. 
-        # However, you are limited by your actions. You can either increase one end of the window by 1 position or contract the window by 1 position. If the new window has a lower max value than the previous best, you add a counter to fail. if you reach 100 fails you automatically return the best max window.
-        # NOTE BY @williamzekaiwang: i coulnd't find how RDP solved this problem, so i'm going to use a greedy algorithm to expand the window
-        # NOTE 2: a dp solution is a more optimal choice. gets out of [100, ... n * fails limit -1, 10001]
+        seq1, seq2, poly_sites = pair_data[best[0]]
         k = best[2] # the midpoint to start expanding the window from
-        if chisq.sf(best[1],1) < 0.05/l: #BF correction (l variable form above increases per chi2 calculation)
-            # using degree of freedom of 1 because of 2x2 chi2 test
-            initial_window = self.win_size
-                        
-            # get pair that mattered and get the windows
-            i, j = pairs[best[0]]
-            seq1 = triplet.sequences[i]
-            seq2 = triplet.sequences[j]
+        initial_window = win_sizes[best[0]]
 
-            # initalize variables to expand the window
-            left, right = best[2] - initial_window // 2, best[2] + initial_window // 2
+        left = max(0, best[2] - initial_window // 2)
+        right = min(len(seq1), best[2] + initial_window // 2)
 
-            fail_count, best_score = 0, 0
-            while fail_count < fail:
-                candidates = []
+        initial_score = self._window_score(seq1, seq2, k, left, right)
+        fail_count = 0
+        best_score = initial_score if initial_score is not None else best[1]
+        while fail_count < fail:
+            candidates = []
 
-                # expand left and right at the same time
-                if left > 0 and right < len(seq1):
-                    el = left - 1
-                    er = right + 1
+            if left > 0 and right < len(seq1):
+                chi2 = self._window_score(seq1, seq2, k, left - 1, right + 1)
+                if chi2 is not None:
+                    candidates.append(('expand', chi2))
 
-                    reg1_left, reg2_left, reg1_right, reg2_right = self.get_window_positions(seq1, seq2, k, el, er)
-                    c_table = self.compute_contingency_table(reg1_right, reg2_right, reg1_left, reg2_left)
-                    chi2, p_value = calculate_chi2(c_table)
+            if left < k:
+                chi2 = self._window_score(seq1, seq2, k, left + 1, right)
+                if chi2 is not None:
+                    candidates.append(('contract_left', chi2))
 
-                    if chi2:
-                        candidates.append(('expand', chi2))
+            if right > k:
+                chi2 = self._window_score(seq1, seq2, k, left, right - 1)
+                if chi2 is not None:
+                    candidates.append(('contract_right', chi2))
 
-                # contract left
-                if left < k:
-                    cl = left + 1
-                    reg1_left, reg2_left, reg1_right, reg2_right = self.get_window_positions(seq1, seq2, k, cl, right)
-                    c_table = self.compute_contingency_table(reg1_right, reg2_right, reg1_left, reg2_left)
-                    chi2, p_value = calculate_chi2(c_table)
+            if not candidates:
+                break
 
-                    if chi2:
-                        candidates.append(('contract_left', chi2))
+            best_move, best_chi2 = max(candidates, key=lambda x: x[1])
 
-
-                # contract right
-                if right > k:
-                    cr = right - 1
-                    reg1_left, reg2_left, reg1_right, reg2_right = self.get_window_positions(seq1, seq2, k, left, cr)
-                    c_table = self.compute_contingency_table(reg1_right, reg2_right, reg1_left, reg2_left)
-                    chi2, p_value = calculate_chi2(c_table)
-
-                    if chi2:
-                        candidates.append(('contract_right', chi2))
-
-                if not candidates:
-                    break  # no valid moves
-
-                # Choose the best candidate
-                best_move, best_chi2 = max(candidates, key=lambda x: x[1])
-
-                if best_chi2 > best_score:
-                    best_score = best_chi2
-
-                else:
-                    fail_count += 1
-
-                # Apply the move 
-                if best_move == 'expand':
-                    left -= 1
-                    right += 1
-                elif best_move == 'contract_left':
-                    left += 1
-                elif best_move == 'contract_right':
-                    right -= 1
-
-            # 3, determine if left or right side of the new window is the best
-            left_peak = chi2_values[best[0]][left]
-            right_peak = chi2_values[best[0]][right]
-            midpoint = left - (left - right)//2
-            if left_peak > right_peak:
-                primary_breakpoint = left
+            if best_chi2 > best_score:
+                best_score = best_chi2
             else:
-                primary_breakpoint = midpoint
+                fail_count += 1
 
-            # Try placing second breakpoint at the mirrored opposite side
-            # Option A: if primary is left, then second is right, and vice versa
-            if primary_breakpoint == left:
-                second_break = midpoint
-            else:
-                second_break = right
+            if best_move == 'expand':
+                left -= 1
+                right += 1
+            elif best_move == 'contract_left':
+                left += 1
+            elif best_move == 'contract_right':
+                right -= 1
 
-            # this way, primary will always be leftmost index
-            midpoint = second_break - (second_break - primary_breakpoint)//2
+        left_peak = chi2_values[best[0]][left]
+        right_peak = chi2_values[best[0]][right] if right < len(chi2_values[best[0]]) else 0
+        midpoint = left + (right - left) // 2
+        if left_peak > right_peak + 1e-12:
+            primary_breakpoint = left
+        else:
+            primary_breakpoint = midpoint
 
-            # Recalculate chi2 for this second breakpoint
-            reg1_l, reg2_l, reg1_r, reg2_r = self.get_window_positions(seq1, seq2, midpoint, primary_breakpoint, second_break)
-            c_table = self.compute_contingency_table(reg1_r, reg2_r, reg1_l, reg2_l)
-            chi2_b2, _ = calculate_chi2(c_table)
-            if chi2_b2:
-                best_score = max(best_score, chi2_b2)
-            final_p = chisq.sf(best_score, df=1)
+        if primary_breakpoint == left:
+            second_break = midpoint
+        else:
+            second_break = right
 
-            aln_pos = [primary_breakpoint,second_break]
+        if second_break <= primary_breakpoint:
+            return
 
-            rec_name, parents = identify_recombinant(triplet, aln_pos)
+        midpoint = primary_breakpoint + (second_break - primary_breakpoint) // 2
 
-            self.raw_results.append((rec_name, parents, *aln_pos, final_p))
+        chi2_b2 = self._window_score(seq1, seq2, midpoint, primary_breakpoint, second_break)
+        if chi2_b2 is not None:
+            best_score = max(best_score, chi2_b2)
+        final_p = chisq.sf(best_score, df=1)
+
+        aln_pos = [
+            self._map_poly_boundary(poly_sites, primary_breakpoint, triplet.sequences.shape[1]),
+            self._map_poly_boundary(poly_sites, second_break, triplet.sequences.shape[1]),
+        ]
+        if aln_pos[1] <= aln_pos[0]:
+            return
+
+        rec_name, parents = identify_recombinant(triplet, aln_pos)
+
+        self.raw_results.append((rec_name, parents, *aln_pos, final_p))
 
         return
+
+    def execute_all(self, names, fail=100):
+        """
+        Bulk equivalent of calling `execute` once per triplet (see
+        `RdpMethod.execute_all`/`Siscan.execute_all` for the general
+        rationale). Only usable when `fixed_win_size` is set, matching the
+        single-triplet `execute`'s own Rust-fast-path gating (the Rust
+        kernel only implements the fixed-window variant; the
+        variable-window algorithm stays Python-only).
+
+        :param names: list of all sequence names in the alignment --
+            self.align's rows correspond 1:1 to these in order.
+        :param fail: same as `execute`'s `fail` parameter (max consecutive
+            non-improving window moves before stopping expansion).
+
+        Sets `self.raw_results` directly and returns `True` on success.
+        Returns `False` (leaving `self.raw_results` untouched) if the Rust
+        extension isn't available or `fixed_win_size` is off, so callers
+        can fall back to the per-triplet `execute` loop instead.
+        """
+        if not self.fixed_win_size:
+            return False
+        result = backend.maxchi_execute_all(
+            names, self.align, self.win_size, fail, self.max_pvalues, self.strip_gaps,
+        )
+        if result is None:
+            return False
+        self.raw_results = result
+        return True

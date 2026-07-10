@@ -60,6 +60,32 @@ class TestRustBackend(unittest.TestCase):
         self.assertEqual(9, len(sum_values[2]))
         self.assertTrue(np.isfinite(pattern_values[2][0]))
 
+    def test_siscan_dense_window_scan_preserves_compact_bounds(self):
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+        sequences = np.array([
+            list("AGCTACTG"),
+            list("CGCTTGGT"),
+            list("GTGAAGGA"),
+        ])
+        out = np.array(list("TCTGCAAG"))
+        dense_pattern, dense_sum, window_bounds = backend.siscan_window_scan_dense(
+            sequences, out, 8, 4, 2, 32, 1
+        )
+        self.assertEqual((4, 15), dense_pattern.shape)
+        self.assertEqual((4, 9), dense_sum.shape)
+        np.testing.assert_array_equal(
+            np.array([[0, 3], [2, 5], [4, 7], [6, 7]]),
+            window_bounds,
+        )
+
+        public_pattern, public_sum = backend.siscan_window_zscores(sequences, out, 8, 4, 2, 32, 1)
+        np.testing.assert_allclose(public_pattern[2], dense_pattern[0])
+        np.testing.assert_allclose(public_pattern[4], dense_pattern[1])
+        np.testing.assert_allclose(public_sum[2], dense_sum[0])
+        np.testing.assert_allclose(public_sum[4], dense_sum[1])
+        self.assertTrue(np.all(public_pattern[7] == 0.0))
+
     def test_bootscan_distances(self):
         if not backend.HAS_RUST:
             self.skipTest("Rust backend is not built")
@@ -74,8 +100,8 @@ class TestRustBackend(unittest.TestCase):
             self.skipTest("Rust backend is not built")
         rows = np.array([list("AAAA"), list("AAAT"), list("AATT")])
         distances = backend.bootscan_distance_replicates(rows, None, [[0, 1, 2, 3], [0, 0, 1, 1]])
-        self.assertEqual(2, len(distances))
-        self.assertEqual(3, len(distances[0]))
+        self.assertIsInstance(distances, np.ndarray)
+        self.assertEqual((2, 3), distances.shape)
         self.assertGreater(distances[0][1], distances[0][0])
 
     def test_geneconv_scan(self):

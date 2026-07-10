@@ -6,9 +6,26 @@ import h5py
 
 import numpy as np
 from scipy.spatial.distance import pdist, cdist
+from scipy.stats import binom
 from openrdp.common import jc_distance
 from openrdp import backend
 from tempfile import NamedTemporaryFile
+
+
+def _binomial_tail_probability(m, n, p):
+    if m <= 0:
+        return 1.0
+    if m > n or not np.isfinite(p) or not 0.0 <= p <= 1.0:
+        return 0.0
+    if p == 0.0:
+        return 0.0
+    if p == 1.0:
+        return 1.0
+    value = float(binom.sf(m - 1, n=n, p=p))
+    if value != 0.0:
+        return value
+    log_value = float(binom.logsf(m - 1, n=n, p=p))
+    return 0.0 if not np.isfinite(log_value) else float(math.exp(log_value))
 
 
 class Bootscan:
@@ -138,7 +155,7 @@ class Bootscan:
             query_window, ref_window if isinstance(self.ref_align, np.ndarray) else None, rand_index_sets
         )
         if dists is not None:
-            dists = np.array(dists, dtype=np.float16).reshape((self.num_replicates,) + array_shape)
+            dists = np.asarray(dists, dtype=np.float16).reshape((self.num_replicates,) + array_shape)
         else:
             # Make bootstrap replicates of alignment
             dists = np.empty((self.num_replicates,) + array_shape, dtype=np.float16)
@@ -312,7 +329,17 @@ class Bootscan:
         possible_regions = []
 
         if isinstance(self.ref_align, np.ndarray):
-            groupings = ((0, 2), (0, 1))
+            # In ref-mode there are only 2 support types (ab=query-vs-ref1,
+            # ac=query-vs-ref2 -- the 2 references are never compared to each
+            # other, so no bc_support exists). The only sequence that can be
+            # flagged as a recombinant is the query (trps[0]): it is the
+            # candidate whenever ab or ac is the winning pair, i.e. every
+            # possible pair value (0 or 1) is consistent with "query is
+            # recombinant". There is no meaningful "reference is recombinant"
+            # hypothesis (that would require a bc_support that is never
+            # computed), so there is exactly one grouping, not one per triplet
+            # member as in non-ref mode.
+            groupings = ((0, 1),)
         else:
             groupings = ((0, 2), (0, 1), (1, 2))
 
@@ -343,22 +370,8 @@ class Bootscan:
                 other_seqs = triplet.sequences[trps[:recomb_candidate] + trps[recomb_candidate + 1:], :]
                 p = np.sum(np.any(recomb_region_cand == other_seqs, axis=0)) / l
 
-                # Calculate p_value. log(i!) is computed via math.lgamma(i+1)
-                # (exact, O(1) per call) instead of re-summing
-                # np.log(np.arange(1, i+1)) from scratch on every iteration
-                # of the loop below -- the latter turned this loop from
-                # O(n) into O(n^2 log n) for no benefit, and was a real
-                # performance bug for long candidate recombinant regions.
-                val = 0
-                log_n_fact = math.lgamma(n + 1)  # log(n!), in log space to prevent integer overflow
-                log_p_n = n * math.log(p) if p > 0 else float('-inf')
-                for i in range(m, n):
-                    log_i_fact = math.lgamma(i + 1)
-                    log_ni_fact = math.lgamma(n - i + 1)
-                    if (log_i_fact + log_ni_fact) != 0:
-                        log_one_minus_p_ni = (n - i) * math.log1p(-p) if p < 1 else (0.0 if n == i else float('-inf'))
-                        val += math.exp(
-                            (log_n_fact - (log_i_fact + log_ni_fact)) + log_p_n + log_one_minus_p_ni)
+                # RDP sums the binomial tail from m through n inclusive.
+                val = _binomial_tail_probability(m, n, p)
 
                 # Get potential recombinant and the parents
                 if val != 0.0:
@@ -426,37 +439,12 @@ class Bootscan:
         # Merge any locations that overlap - eg [1, 5] and [3, 7] would become [1, 7]
         for key in results_dict:
             merged_regions = []
-
-            regions = list(sorted(results_dict[key], reverse = True))
-            while len(regions) != 0:
-                region = regions.pop()
-                merged = list(region)
-                if len(regions) == 0:
-                    merged_regions.append(merged)
-                    break
-                next_region = regions.pop()
-                while merged[1] >= next_region[0]:
-                    merged[1] = max(merged[1], next_region[1])
-                    if len(regions) == 0: break
-                    next_region = regions.pop()
-                merged_regions.append(merged)
-                regions.append(next_region)
-            
-            '''
-            for region in results_dict[key]:
-                region = list(region)
-                old_regions = list(results_dict[key])
-                for region2 in old_regions:
-                    start = region[0]
-                    end = region[1]
-                    start2 = region2[0]
-                    end2 = region2[1]
-                    if start <= start2 <= end or start <= end2 <= end:
-                        region[0] = min(start,start2)
-                        region[1] = max(end, end2)
-                        results_dict[key].remove(region2)
-                merged_regions.append(region)
-            '''
+            for start, end, p_value in sorted(results_dict[key]):
+                if merged_regions and start <= merged_regions[-1][1]:
+                    merged_regions[-1][1] = max(merged_regions[-1][1], end)
+                    merged_regions[-1][2] = min(merged_regions[-1][2], p_value)
+                else:
+                    merged_regions.append([start, end, p_value])
 
 
             # Output the results

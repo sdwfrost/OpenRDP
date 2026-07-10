@@ -228,24 +228,39 @@ pub fn identify_recombinant_idx(
         }
     }
 
-    let mut r_coeff = vec![0.0, 0.0, 0.0];
-    if all_equal(&upstream[0]) || all_equal(&downstream[0]) {
-        r_coeff[0] = f64::NAN;
-    } else if all_equal(&upstream[1]) || all_equal(&downstream[1]) {
-        r_coeff[1] = f64::NAN;
-    } else if all_equal(&upstream[2]) || all_equal(&downstream[2]) {
-        r_coeff[2] = f64::NAN;
-    } else {
-        for i in 0..3 {
-            r_coeff[i] = pearson(&upstream[i], &downstream[i]);
+    // Calculate Pearson's correlation coefficient for each candidate "recombinant" index
+    // independently. The previous elif-chain only evaluated ONE index (whichever was
+    // first found degenerate) and skipped the `else` branch computing the real
+    // correlations entirely, leaving the other two indices at the literal default `0.0`
+    // instead of their own real correlation -- silently discarding valid signal whenever
+    // any index was degenerate. This mirrors the identical bug already fixed in
+    // `identify_recombinant` (openrdp/common.py).
+    let mut r_coeff = vec![f64::NAN; 3];
+    for i in 0..3 {
+        if all_equal(&upstream[i]) || all_equal(&downstream[i]) {
+            continue;
         }
+        r_coeff[i] = pearson(&upstream[i], &downstream[i]);
     }
 
+    // Most likely recombinant is the sequence with the lowest coefficient, ignoring NaNs
+    // (a `nanargmin` equivalent) -- falling back to index 0 only when every index is NaN
+    // (no statistically meaningful choice is possible). The previous
+    // `r_coeff[i].is_nan() || (...)` formula unconditionally preferred ANY NaN index over
+    // a real, even strongly negative, correlation elsewhere -- effectively the opposite of
+    // "ignore NaN and find the true minimum".
     let mut rec_idx = 0usize;
-    for i in 1..3 {
-        if r_coeff[i].is_nan() || (!r_coeff[rec_idx].is_nan() && r_coeff[i] < r_coeff[rec_idx]) {
+    let mut best_value = f64::INFINITY;
+    let mut found = false;
+    for (i, &value) in r_coeff.iter().enumerate() {
+        if !value.is_nan() && value < best_value {
+            best_value = value;
             rec_idx = i;
+            found = true;
         }
+    }
+    if !found {
+        rec_idx = 0;
     }
     let parents = (0..3).filter(|&idx| idx != rec_idx).collect();
     (rec_idx, parents)
@@ -293,9 +308,6 @@ pub fn binomial_logsf(m: usize, n: usize, p: f64) -> Option<f64> {
 }
 
 pub fn chi2_contingency(table: [[usize; 3]; 3]) -> Option<(f64, f64)> {
-    if !((table[0][0] > 0 && table[0][1] > 0) || (table[1][0] > 0 && table[1][1] > 0)) {
-        return None;
-    }
     let total = table[2][2] as f64;
     if total == 0.0 {
         return None;
@@ -304,6 +316,14 @@ pub fn chi2_contingency(table: [[usize; 3]; 3]) -> Option<(f64, f64)> {
     for row in 0..3 {
         for col in 0..3 {
             let expected = table[row][2] as f64 * table[2][col] as f64 / total;
+            // An expected frequency of zero (e.g. an empty region, or an outcome that
+            // never occurs anywhere in the table) makes the chi-squared test undefined.
+            // This is the correct, sufficient guard on its own: a previous, separate
+            // pre-check here (`(table[0][0] > 0 && table[0][1] > 0) || (table[1][0] > 0
+            // && table[1][1] > 0)`) tested raw cell counts instead of expected
+            // frequencies, and incorrectly rejected valid, highly significant tables such
+            // as [[0, 5, 5], [5, 0, 5], [5, 5, 10]] (perfect discordance between the two
+            // rows), silently discarding real signal.
             if expected == 0.0 {
                 return None;
             }
@@ -311,7 +331,13 @@ pub fn chi2_contingency(table: [[usize; 3]; 3]) -> Option<(f64, f64)> {
             chi2 += (observed - expected).powi(2) / expected;
         }
     }
-    let dist = ChiSquared::new(4.0).ok()?;
+    // `table`'s 3rd row/column are precomputed marginal totals, not independent
+    // categories, so the real test is a 2x2 table with 1 degree of freedom -- not 4 (the
+    // dof a naive (3-1)*(3-1) count, or scipy's own auto-inferred dof for a literal 3x3
+    // shape, would give). This p-value is currently unused by every caller (they only
+    // consume `chi2`, recomputing their own df=1 significance test separately), but is
+    // fixed here for correctness/hygiene and in case of future callers.
+    let dist = ChiSquared::new(1.0).ok()?;
     Some((chi2, 1.0 - dist.cdf(chi2)))
 }
 
@@ -327,9 +353,45 @@ pub fn gaussian_kernel(sigma: f64) -> Vec<f64> {
     kernel
 }
 
-pub fn gaussian_filter_nearest(values: &[f64], sigma: f64) -> Vec<f64> {
+/// Maps an (possibly out-of-bounds, possibly very negative/positive) index into `[0, n)`
+/// using the same "half-sample symmetric" reflection scipy's `scipy.ndimage.gaussian_filter1d`
+/// uses for its default `mode='reflect'` boundary handling: `(d c b a | a b c d | d c b a)`,
+/// i.e. the array is mirrored *at* the edge (the edge element is not duplicated) and the
+/// mirrored copies repeat with period `2*n`. This generalizes correctly even when the
+/// filter radius exceeds `n` (multiple reflections), which happens routinely for the short
+/// compressed-site sequences MaxChi/Chimaera scan.
+fn reflect_index(i: isize, n: isize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let period = 2 * n;
+    let mut m = i % period;
+    if m < 0 {
+        m += period;
+    }
+    if m >= n {
+        m = period - 1 - m;
+    }
+    m as usize
+}
+
+/// 1-D Gaussian smoothing matching `scipy.ndimage.gaussian_filter1d(values, sigma)`'s
+/// *default* boundary behavior (`mode='reflect'`) exactly.
+///
+/// This used to clamp out-of-bounds indices to the nearest edge element (`'nearest'`/
+/// `'constant'`-like behavior), which diverges substantially from scipy's actual default
+/// `'reflect'` mode near array boundaries -- precisely where MaxChi/Chimaera's breakpoint
+/// peak-finding is most sensitive, since short compressed-site sequences put real peaks
+/// close to the edges far more often than chance would suggest. Verified bit-for-bit
+/// (within float rounding) against `scipy.ndimage.gaussian_filter1d` for arrays as short as
+/// a single element and for filter radii that exceed the array length several times over.
+pub fn gaussian_filter_reflect(values: &[f64], sigma: f64) -> Vec<f64> {
     let kernel = gaussian_kernel(sigma);
     let radius = (kernel.len() / 2) as isize;
+    let n = values.len() as isize;
+    if n == 0 {
+        return vec![];
+    }
     (0..values.len())
         .into_par_iter()
         .map(|i| {
@@ -337,11 +399,129 @@ pub fn gaussian_filter_nearest(values: &[f64], sigma: f64) -> Vec<f64> {
                 .iter()
                 .enumerate()
                 .map(|(k, weight)| {
-                    let idx = (i as isize + k as isize - radius).clamp(0, values.len() as isize - 1)
-                        as usize;
-                    values[idx] * weight
+                    let raw_idx = i as isize + k as isize - radius;
+                    values[reflect_index(raw_idx, n)] * weight
                 })
                 .sum()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chi2_contingency, gaussian_filter_reflect, identify_recombinant_idx};
+
+    #[test]
+    fn identify_recombinant_computes_each_index_independently() {
+        // Same construction as
+        // tests/test_common.py::test_identify_recombinant_computes_each_index_independently:
+        // sequence A's upstream distances to B and C are equal (degenerate -> NaN for A),
+        // but B and C both have real, non-degenerate correlations: B's is +1.0, C's is the
+        // smallest at -1.0. The previous elif-chain only ever populated ONE of the three
+        // r_coeff entries (whichever was first found degenerate), leaving the other two at
+        // the literal default 0.0 -- combined with a tie-break formula that unconditionally
+        // preferred any NaN index over a real value, this always selected A (the merely
+        // degenerate index) here rather than C (the real, most-negative-correlation
+        // recombinant).
+        let seq_a = b"AAAACCCC";
+        let seq_b = b"AAATCCCT";
+        let seq_c = b"AATACTTT";
+        let (rec_idx, parents) = identify_recombinant_idx([seq_a, seq_b, seq_c], 4, 4);
+        assert_eq!(rec_idx, 2);
+        assert_eq!(parents, vec![0usize, 1usize]);
+    }
+
+    #[test]
+    fn identify_recombinant_all_degenerate_falls_back_to_first_index() {
+        // When every index's upstream/downstream distances are degenerate (e.g. all three
+        // sequences identical), r_coeff is all-NaN and there is no statistically
+        // meaningful choice; the fallback must deterministically pick index 0 rather than
+        // panicking or picking arbitrarily.
+        let seq = b"AAAACCCC";
+        let (rec_idx, parents) = identify_recombinant_idx([seq, seq, seq], 4, 4);
+        assert_eq!(rec_idx, 0);
+        assert_eq!(parents, vec![1usize, 2usize]);
+    }
+
+    #[test]
+    fn accepts_significant_discordant_table() {
+        // Perfect discordance between the two rows: row 0 is all mismatches (except its
+        // own margin), row 1 is all matches. A previous raw-cell guard clause
+        // (`(table[0][0] > 0 && table[0][1] > 0) || (table[1][0] > 0 && table[1][1] >
+        // 0)`) wrongly rejected this as `None` even though every expected frequency here
+        // is strictly positive (5*5/10 = 2.5), silently discarding a real, strongly
+        // significant signal.
+        let table = [[0, 5, 5], [5, 0, 5], [5, 5, 10]];
+        let result = chi2_contingency(table);
+        assert!(result.is_some());
+        let (chi2, _p_value) = result.unwrap();
+        assert!((chi2 - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_genuinely_degenerate_table() {
+        // Row 1 is entirely empty (no observations at all), so its expected frequencies
+        // are always zero: the chi-squared statistic is undefined here, and `None` is the
+        // correct result.
+        let table = [[5, 5, 10], [0, 0, 0], [5, 5, 10]];
+        assert!(chi2_contingency(table).is_none());
+    }
+
+    #[test]
+    fn degrees_of_freedom_is_one_not_four() {
+        // Regression test for a bug where the p-value was computed from a ChiSquared(4)
+        // distribution (as if the padded 3x3 table were a genuine 3x3 contingency table)
+        // instead of ChiSquared(1) (the correct dof for the real underlying 2x2 table).
+        // Table taken from `tests/test_common.py::test_calculate_chi2`.
+        let table = [[338, 363, 701], [125, 156, 281], [463, 519, 982]];
+        let (chi2, p_value) = chi2_contingency(table).unwrap();
+        assert!((chi2 - 1.12167730538656).abs() < 1e-6);
+        // scipy.stats.chi2.sf(1.12167730538656, df=1) ~= 0.28963...
+        assert!((p_value - 0.2896).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gaussian_filter_reflect_matches_scipy_default_mode() {
+        // Regression test for a real Rust/Python parity bug: this filter previously
+        // clamped out-of-bounds indices to the nearest edge element ('nearest'/'constant'
+        // boundary handling), but chimaera.py/maxchi.py both call
+        // `scipy.ndimage.gaussian_filter1d(values, 1.5)` with no explicit `mode`, which
+        // defaults to `mode='reflect'` (half-sample symmetric: `d c b a | a b c d | d c b
+        // a`, the edge value is NOT duplicated). For a short array with a single sharp
+        // peak near the edge, the two modes diverge substantially -- exactly the
+        // situation MaxChi/Chimaera hit constantly, since their compressed bitstrings are
+        // often only slightly longer than the smoothing kernel's own radius.
+        //
+        // Expected values are `scipy.ndimage.gaussian_filter1d([0.,0.,0.,4.,0.], 1.5)`,
+        // confirmed independently against a hand-derived "half-sample symmetric" index
+        // formula in Python before porting (see the session's investigation notes).
+        let values = [0.0, 0.0, 0.0, 4.0, 0.0];
+        let smoothed = gaussian_filter_reflect(&values, 1.5);
+        let expected = [
+            0.17472389, 0.44559027, 0.88261661, 1.20783442, 1.28923481,
+        ];
+        for (got, want) in smoothed.iter().zip(expected.iter()) {
+            assert!((got - want).abs() < 1e-6, "got {:?} want {:?}", smoothed, expected);
+        }
+    }
+
+    #[test]
+    fn gaussian_filter_reflect_handles_radius_larger_than_array() {
+        // The Gaussian kernel radius (~6 for sigma=1.5) routinely exceeds the length of
+        // MaxChi/Chimaera's short compressed-site arrays, requiring multiple
+        // reflections to resolve an index -- verify this degenerate-looking but common
+        // case still matches scipy exactly, including the single-element case (n=1).
+        let single = [3.0];
+        let smoothed = gaussian_filter_reflect(&single, 1.5);
+        assert_eq!(smoothed.len(), 1);
+        assert!((smoothed[0] - 3.0).abs() < 1e-9);
+
+        // scipy.ndimage.gaussian_filter1d([1.,2.,3.], 1.5)
+        let three = [1.0, 2.0, 3.0];
+        let smoothed = gaussian_filter_reflect(&three, 1.5);
+        let expected = [1.70878885, 2.0, 2.29121115];
+        for (got, want) in smoothed.iter().zip(expected.iter()) {
+            assert!((got - want).abs() < 1e-6, "got {:?} want {:?}", smoothed, expected);
+        }
+    }
 }

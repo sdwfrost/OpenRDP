@@ -28,9 +28,12 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(common::pairwise_identity_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(maxchi::maxchi_table, m)?)?;
     m.add_function(wrap_pyfunction!(maxchi::maxchi_execute, m)?)?;
+    m.add_function(wrap_pyfunction!(maxchi::maxchi_execute_all, m)?)?;
     m.add_function(wrap_pyfunction!(chimaera::chimaera_table, m)?)?;
     m.add_function(wrap_pyfunction!(chimaera::chimaera_execute, m)?)?;
+    m.add_function(wrap_pyfunction!(chimaera::chimaera_execute_all, m)?)?;
     m.add_function(wrap_pyfunction!(rdp::rdp_execute, m)?)?;
+    m.add_function(wrap_pyfunction!(rdp::rdp_execute_all, m)?)?;
     m.add_function(wrap_pyfunction!(siscan::siscan_count_patterns, m)?)?;
     m.add_function(wrap_pyfunction!(siscan::siscan_shuffle_zscore, m)?)?;
     m.add_function(wrap_pyfunction!(siscan::siscan_window_zscores, m)?)?;

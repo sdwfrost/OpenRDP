@@ -1,5 +1,6 @@
 import os
 import unittest
+import warnings
 from unittest import mock
 
 from openrdp.common import read_fasta
@@ -37,6 +38,49 @@ class TestMain(unittest.TestCase):
         aln3 = StringIO('>seq1\nZXCXZATC\n>seq2\nATCATATC\n>seq3\nTGTTCAGA\n')
         with self.assertRaises(SystemExit):
             self.scanner._import_data(aln3)
+
+
+class TestRunScansRefMode(unittest.TestCase):
+    """
+    First end-to-end (Scanner.run_scans) test of reference-alignment mode.
+    Before this, only unit/constructor-level tests exercised `ref_align`
+    (test_bootscan.py, test_common.py, test_rdp.py) -- nothing called
+    `run_scans(infile, ref_file=...)` itself, so the whole pipeline (UPGMA
+    tree setup, per-method ref-mode dispatch, and the ThreeSeq/GENECONV
+    ref_file gap below) had zero regression coverage.
+    """
+    basepath = os.path.dirname(os.path.abspath(__file__))
+    SHORT_INFILE = os.path.join(basepath, 'short.fasta')
+    SHORT_REFFILE = os.path.join(basepath, 'short_ref.fasta')
+    CONFIG = os.path.join(basepath, 'test_cfg.ini')
+
+    def test_ref_file_runs_end_to_end_and_warns_for_unsupported_methods(self):
+        # bootscan supports ref-mode; threeseq does not (see the ref_file
+        # handling in Scanner.run_scans) -- selecting both in the same run
+        # exercises both the normal ref-mode path and the new warning.
+        scanner = Scanner(cfg=self.CONFIG, methods=['bootscan', 'threeseq'])
+
+        with self.assertWarns(UserWarning) as cm:
+            results = scanner.run_scans(self.SHORT_INFILE, ref_file=self.SHORT_REFFILE)
+
+        self.assertIn('threeseq', str(cm.warning))
+        self.assertIn('ref_file', str(cm.warning))
+
+        # Doesn't crash, and both methods still produce a (possibly empty)
+        # results list keyed by their alias.
+        self.assertIn('bootscan', results.dict)
+        self.assertIn('threeseq', results.dict)
+        self.assertIsInstance(results.dict['bootscan'], list)
+        self.assertIsInstance(results.dict['threeseq'], list)
+
+    def test_ref_file_does_not_warn_when_only_ref_mode_methods_selected(self):
+        scanner = Scanner(cfg=self.CONFIG, methods=['bootscan'])
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            scanner.run_scans(self.SHORT_INFILE, ref_file=self.SHORT_REFFILE)
+
+        self.assertEqual([], caught)
 
 
 class TestConfigureRayonThreadsForMpi(unittest.TestCase):
