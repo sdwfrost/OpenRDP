@@ -6,6 +6,7 @@ from scipy.stats import chi2_contingency
 import json
 
 from .common import calculate_chi2, identify_recombinant
+from . import backend
 
 
 class MaxChi:
@@ -107,34 +108,17 @@ class MaxChi:
         :param half_win_size: half the width of the window
         :return: the contingency table
         """
-        # Record the totals for the rows and columns
-        c_table = [[0, 0, 0],
-                   [0, 0, 0],
-                   [0, 0, 0]]
-        reg1_left = np.array(reg1_left)
-        reg2_left = np.array(reg2_left)
-        reg1_right = np.array(reg1_right)
-        reg2_right = np.array(reg2_right)
-
-        # Compute matches/mismatches
-        left_matches = np.sum(reg1_left == reg2_left)
-        left_mismatches = len(reg1_left) - left_matches
-        right_matches = np.sum(reg1_right == reg2_right)
-        right_mismatches = len(reg1_right) - right_matches
-
-        # Contingency table
-        c_table = np.array([
-            [left_matches, left_mismatches, left_matches+left_mismatches],
-            [right_matches, right_mismatches, right_matches+right_mismatches],
-            [left_matches+right_matches, left_mismatches+right_mismatches, left_matches+right_matches+left_mismatches+right_mismatches]
-        ])
-        return c_table
+        return backend.maxchi_table(reg1_right, reg2_right, reg1_left, reg2_left)
 
     def execute(self, triplet, fail=100):
         """
         Executes the MaxChi algorithm
         :param triplet: a triplet object
         """
+        rust_results = backend.maxchi_execute(triplet, self.win_size, fail)
+        if rust_results is not None:
+            self.raw_results.extend(rust_results)
+            return
 
         # 1. Sample two sequences
         pairs = ((0, 1), (1, 2), (2, 0))

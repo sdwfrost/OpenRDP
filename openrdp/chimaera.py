@@ -4,6 +4,7 @@ from scipy.signal import find_peaks
 from scipy.stats import chi2 as chisq
 
 from .common import calculate_chi2, identify_recombinant
+from . import backend
 
 
 class Chimaera:
@@ -95,27 +96,7 @@ class Chimaera:
         :return: the contingency table
         """
 
-        c_table = [[0, 0, 0],
-                   [0, 0, 0],
-                   [0, 0, 0]]
-
-        # Compute contingency table for each window position
-        count_r_ones = np.count_nonzero(reg_right)
-        c_table[0][0] = count_r_ones
-        c_table[0][1] = abs(half_win_size - count_r_ones)
-
-        count_l_ones = np.count_nonzero(reg_left)
-        c_table[1][0] = count_l_ones
-        c_table[1][1] = abs(half_win_size - count_l_ones)
-
-        # Sum the rows and columns
-        c_table[0][2] = c_table[0][0] + c_table[0][1]
-        c_table[1][2] = c_table[1][0] + c_table[1][1]
-        c_table[2][0] = c_table[0][0] + c_table[1][0]
-        c_table[2][1] = c_table[0][1] + c_table[1][1]
-        c_table[2][2] = c_table[0][2] + c_table[1][2]
-
-        return c_table
+        return backend.chimaera_table(reg_left, reg_right, half_win_size)
 
     @staticmethod
     def compress_triplet_aln(new_aln):
@@ -184,6 +165,11 @@ class Chimaera:
         Executes the Chimaera algorithm
         :param triplets: a triplet object
         """
+        rust_results = backend.chimaera_execute(triplet, self.win_size, fail)
+        if rust_results is not None:
+            self.raw_results.extend(rust_results)
+            return
+
         # Try every possible combination of "parentals" and "recombinant"
         combos = [(0, 1, 2), (1, 2, 0), (2, 1, 0)]
         for run in combos:

@@ -46,6 +46,7 @@ We hope to build a reasonable approximation as a community resource, but it has 
 * `scipy` version [1.5.0](https://docs.scipy.org/doc/scipy/reference/release.1.5.0.html) or later
 * `h5py` version [3.8.0](https://docs.h5py.org/en/stable/build.html) or later
 * `mpi4py` optional for parallel processing
+* Rust and `maturin` for building the optional PyO3 backend. The backend uses Rayon for multithreaded sequence kernels and falls back to Python implementations if the extension is unavailable.
 
 ## Installation
 

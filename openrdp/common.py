@@ -4,6 +4,7 @@ from scipy.stats import chi2_contingency
 from scipy.stats import pearsonr
 import copy
 import sys
+from . import backend
 
 class node:
     """
@@ -23,6 +24,10 @@ def merge_breakpoints(raw_results):
     took from siscan
     added max_pvalue clause
     """
+    rust_results = backend.merge_breakpoints(raw_results)
+    if rust_results is not None:
+        return rust_results
+
     results_dict = {}
     results = []
 
@@ -129,12 +134,7 @@ def reduce_to_unique_seqs(aln):
 
 
 def percent_diff(s1, s2):
-    s1_valid = (s1 == 'A') | (s1 == 'T') | (s1 == 'G') | (s1 == 'C')
-    s2_valid = (s2 == 'A') | (s2 == 'T') | (s2 == 'G') | (s2 == 'C')
-    valid = s1_valid & s2_valid
-    diffs = np.sum(s1[valid] != s2[valid])
-    num_valid = valid.sum()
-    return diffs.sum() / num_valid if num_valid else 0
+    return backend.percent_diff(s1, s2)
 
 
 def jc_distance(s1, s2):
@@ -144,10 +144,7 @@ def jc_distance(s1, s2):
     :param s2: the second sequence
     :return: the pairwise JC69 distance between 2 sequences
     """
-    p_dist = percent_diff(s1, s2)
-    if p_dist >= 0.75:
-        return 1
-    return -0.75 * np.log(1 - (p_dist * 4 / 3)) if p_dist else 0
+    return backend.jc_distance(s1, s2)
 
 
 def find_parent(id1, id2, id3, root):
@@ -414,6 +411,7 @@ class Triplet:
         self.sequences = seqs
         self.names = names
         self.idxs = idxs
+        self._site_indices = backend.triplet_site_indices(seqs)
         self.poly_sites_align, self.poly_sites = self.remove_monomorphic_sites()
         self.info_sites_align, self.info_sites, self.uninfo_sites = self.remove_uninformative_sites()
 
@@ -439,6 +437,10 @@ class Triplet:
                   list, integer indices of informative sites in original alignment
                   list, integer indices of non-informative sites in original alignment
         """
+        if self._site_indices is not None:
+            _, infor_sites, uninfor_sites = self._site_indices
+            return self.sequences[:, infor_sites], infor_sites, uninfor_sites
+
         infor_sites = []
         uninfor_sites = []
         for i in range(self.sequences.shape[1]):
@@ -457,6 +459,10 @@ class Triplet:
         Remove monomorphic sites
         :return: a tuple containing the polymorphic sites and the positions of polymorphic sites
         """
+        if self._site_indices is not None:
+            poly_sites, _, _ = self._site_indices
+            return self.sequences[:, poly_sites], poly_sites
+
         poly_sites = []
         # Find positions of polymorphic sites
         for i in range(self.sequences.shape[1]):

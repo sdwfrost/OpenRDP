@@ -1,4 +1,5 @@
 import copy
+import math
 import random
 import os
 import h5py
@@ -6,6 +7,7 @@ import h5py
 import numpy as np
 from scipy.spatial.distance import pdist, cdist
 from openrdp.common import jc_distance
+from openrdp import backend
 from tempfile import NamedTemporaryFile
 
 
@@ -117,24 +119,31 @@ class Bootscan:
             array_shape = ((self.align.shape[0] * self.ref_align.shape[0]),)
         else:
             array_shape = ((self.align.shape[0] - 1) * (self.align.shape[0]) //2,)
-        # Make bootstrap replicates of alignment
-        num_arrays = self.num_replicates
-        dists = np.empty((num_arrays,) + array_shape, dtype=np.float16)
         np.random.seed(self.random_seed)
         random.seed(self.random_seed)
-        for rep in range(self.num_replicates):
-            rand_indices = np.random.randint(0, query_window.shape[1], query_window.shape[1])
+        rand_index_sets = [
+            np.random.randint(0, query_window.shape[1], query_window.shape[1])
+            for _ in range(self.num_replicates)
+        ]
+        dists = backend.bootscan_distance_replicates(
+            query_window, ref_window if isinstance(self.ref_align, np.ndarray) else None, rand_index_sets
+        )
+        if dists is not None:
+            dists = np.array(dists, dtype=np.float16).reshape((self.num_replicates,) + array_shape)
+        else:
+            # Make bootstrap replicates of alignment
+            dists = np.empty((self.num_replicates,) + array_shape, dtype=np.float16)
+            for rep, rand_indices in enumerate(rand_index_sets):
+                # Shuffle columns with replacement
+                rep_window = query_window[:, rand_indices]
 
-            # Shuffle columns with replacement
-            rep_window = query_window[:, rand_indices]
+                if isinstance(self.ref_align, np.ndarray):
+                    ref_rep_window = ref_window[:, rand_indices]
+                    dist_mat = cdist(rep_window, ref_rep_window, jc_distance).flatten()
+                else:
+                    dist_mat = pdist(rep_window, jc_distance)
 
-            if isinstance(self.ref_align, np.ndarray):
-                ref_rep_window = ref_window[:, rand_indices]
-                dist_mat = cdist(rep_window, ref_rep_window, jc_distance).flatten()
-            else:
-                dist_mat = pdist(rep_window, jc_distance)
-
-            dists[rep] = dist_mat
+                dists[rep] = dist_mat
 
         dt_matrix_file = NamedTemporaryFile('w', prefix="dt_mtrx_", delete=False)
         
@@ -278,7 +287,7 @@ class Bootscan:
                     log_i_fact = np.sum(np.log(np.arange(1, i + 1)))
                     log_ni_fact = np.sum(np.log(np.arange(1, n - i + 1)))
                     if (log_i_fact + log_ni_fact) != 0:
-                        val += np.math.exp(
+                        val += math.exp(
                             (log_n_fact - (log_i_fact + log_ni_fact)) + np.log(p ** n) + np.log((1 - p) ** (n - i)))
 
                 # Get potential recombinant and the parents

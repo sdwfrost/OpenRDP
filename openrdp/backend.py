@@ -1,0 +1,280 @@
+import importlib
+import numpy as np
+
+try:
+    _rust = importlib.import_module("openrdp._rust")
+except ImportError:  # pragma: no cover - exercised when extension is not built
+    _rust = None
+
+
+HAS_RUST = _rust is not None
+
+
+def _as_bytes(seq):
+    if isinstance(seq, (bytes, bytearray)):
+        return bytes(seq)
+    if isinstance(seq, np.ndarray):
+        if seq.dtype.kind in ("S", "U", "O"):
+            return "".join(seq.astype(str).tolist()).encode("ascii")
+        return bytes(seq.tolist())
+    if isinstance(seq, str):
+        return seq.encode("ascii")
+    if isinstance(seq, (list, tuple)) and all(isinstance(item, (int, np.integer)) for item in seq):
+        return bytes(int(item) for item in seq)
+    return "".join(map(str, seq)).encode("ascii")
+
+
+def percent_diff(seq1, seq2):
+    if HAS_RUST:
+        return _rust.percent_diff_bytes(_as_bytes(seq1), _as_bytes(seq2))
+    s1 = np.asarray(seq1)
+    s2 = np.asarray(seq2)
+    s1_valid = (s1 == 'A') | (s1 == 'T') | (s1 == 'G') | (s1 == 'C')
+    s2_valid = (s2 == 'A') | (s2 == 'T') | (s2 == 'G') | (s2 == 'C')
+    valid = s1_valid & s2_valid
+    diffs = np.sum(s1[valid] != s2[valid])
+    num_valid = valid.sum()
+    return diffs.sum() / num_valid if num_valid else 0
+
+
+def jc_distance(seq1, seq2):
+    if HAS_RUST:
+        return _rust.jc_distance_bytes(_as_bytes(seq1), _as_bytes(seq2))
+    p_dist = percent_diff(seq1, seq2)
+    if p_dist >= 0.75:
+        return 1
+    return -0.75 * np.log(1 - (p_dist * 4 / 3)) if p_dist else 0
+
+
+def maxchi_table(reg1_right, reg2_right, reg1_left, reg2_left):
+    if HAS_RUST:
+        return np.array(_rust.maxchi_table(
+            _as_bytes(reg1_right), _as_bytes(reg2_right),
+            _as_bytes(reg1_left), _as_bytes(reg2_left),
+        ))
+    reg1_left = np.array(reg1_left)
+    reg2_left = np.array(reg2_left)
+    reg1_right = np.array(reg1_right)
+    reg2_right = np.array(reg2_right)
+    left_matches = np.sum(reg1_left == reg2_left)
+    left_mismatches = len(reg1_left) - left_matches
+    right_matches = np.sum(reg1_right == reg2_right)
+    right_mismatches = len(reg1_right) - right_matches
+    return np.array([
+        [left_matches, left_mismatches, left_matches + left_mismatches],
+        [right_matches, right_mismatches, right_matches + right_mismatches],
+        [left_matches + right_matches, left_mismatches + right_mismatches,
+         left_matches + right_matches + left_mismatches + right_mismatches]
+    ])
+
+
+def chimaera_table(reg_left, reg_right, half_win_size):
+    if HAS_RUST:
+        return _rust.chimaera_table(_as_bytes(reg_left), _as_bytes(reg_right), int(half_win_size))
+    c_table = [[0, 0, 0],
+               [0, 0, 0],
+               [0, 0, 0]]
+    count_r_ones = np.count_nonzero(reg_right)
+    c_table[0][0] = count_r_ones
+    c_table[0][1] = abs(half_win_size - count_r_ones)
+    count_l_ones = np.count_nonzero(reg_left)
+    c_table[1][0] = count_l_ones
+    c_table[1][1] = abs(half_win_size - count_l_ones)
+    c_table[0][2] = c_table[0][0] + c_table[0][1]
+    c_table[1][2] = c_table[1][0] + c_table[1][1]
+    c_table[2][0] = c_table[0][0] + c_table[1][0]
+    c_table[2][1] = c_table[0][1] + c_table[1][1]
+    c_table[2][2] = c_table[0][2] + c_table[1][2]
+    return c_table
+
+
+def pairwise_identity(reg_ab, reg_bc, reg_ac):
+    if HAS_RUST:
+        ab, bc, ac = _rust.pairwise_identity_bytes(
+            _as_bytes(reg_ab[0]), _as_bytes(reg_ab[1]),
+            _as_bytes(reg_bc[0]), _as_bytes(reg_bc[1]),
+            _as_bytes(reg_ac[0]), _as_bytes(reg_ac[1]),
+        )
+        return list(map(int, ab)), list(map(int, bc)), list(map(int, ac))
+    a_b = [int(reg_ab[0, i] == reg_ab[1, i]) for i in range(reg_ab.shape[1])]
+    b_c = [int(reg_bc[0, i] == reg_bc[1, i]) for i in range(reg_bc.shape[1])]
+    a_c = [int(reg_ac[0, i] == reg_ac[1, i]) for i in range(reg_ac.shape[1])]
+    return a_b, b_c, a_c
+
+
+def siscan_count_patterns(seq_array):
+    if HAS_RUST:
+        return _rust.siscan_count_patterns(*[_as_bytes(seq) for seq in seq_array])
+    a, b, c, d = seq_array
+    pat_counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ab = a == b
+    bc = b == c
+    ac = a == c
+    ad = a == d
+    cd = c == d
+    bd = b == d
+    pat_counts[0] = np.sum(np.logical_not(ab) & np.logical_not(ac) & np.logical_not(ad) & np.logical_not(bc) & np.logical_not(bd) & np.logical_not(cd))
+    pat_counts[1] = np.sum(ab & np.logical_not(ac) & np.logical_not(ad) & np.logical_not(cd))
+    pat_counts[2] = np.sum(ac & np.logical_not(ab) & np.logical_not(ad) & np.logical_not(bd))
+    pat_counts[3] = np.sum(ad & np.logical_not(ab) & np.logical_not(ac) & np.logical_not(bc))
+    pat_counts[4] = np.sum(bc & np.logical_not(ab) & np.logical_not(bd) & np.logical_not(ad))
+    pat_counts[5] = np.sum(bd & np.logical_not(ab) & np.logical_not(bc) & np.logical_not(ac))
+    pat_counts[6] = np.sum(cd & np.logical_not(bc) & np.logical_not(ac) & np.logical_not(ab))
+    pat_counts[7] = np.sum(ab & cd & np.logical_not(bc))
+    pat_counts[8] = np.sum(ac & bd & np.logical_not(bc))
+    pat_counts[9] = np.sum(ad & bc & np.logical_not(ab))
+    pat_counts[10] = np.sum(ab & bc & np.logical_not(ad))
+    pat_counts[11] = np.sum(ab & bd & np.logical_not(ac))
+    pat_counts[12] = np.sum(ac & cd & np.logical_not(ab))
+    pat_counts[13] = np.sum(bc & cd & np.logical_not(ab))
+    pat_counts[14] = np.sum(ab & bc & ad)
+    return pat_counts
+
+
+def rdp_execute(triplet, win_size, min_id, max_id, total_triplets):
+    if not HAS_RUST:
+        return None
+    raw_results = _rust.rdp_execute(
+        _as_bytes(triplet.sequences[0]),
+        _as_bytes(triplet.sequences[1]),
+        _as_bytes(triplet.sequences[2]),
+        list(map(int, triplet.info_sites)),
+        int(win_size),
+        float(min_id),
+        float(max_id),
+        int(total_triplets),
+    )
+    results = []
+    names = triplet.names
+    for rec_idx, parent_idxs, start, end, pvalue in raw_results:
+        results.append((
+            names[rec_idx],
+            [names[parent_idx] for parent_idx in parent_idxs],
+            start,
+            end,
+            pvalue,
+        ))
+    return results
+
+
+def triplet_site_indices(sequences):
+    if not HAS_RUST:
+        return None
+    return _rust.triplet_site_indices(
+        _as_bytes(sequences[0]),
+        _as_bytes(sequences[1]),
+        _as_bytes(sequences[2]),
+    )
+
+
+def maxchi_execute(triplet, win_size, fail):
+    if not HAS_RUST:
+        return None
+    raw_results = _rust.maxchi_execute(
+        _as_bytes(triplet.sequences[0]),
+        _as_bytes(triplet.sequences[1]),
+        _as_bytes(triplet.sequences[2]),
+        list(map(int, triplet.poly_sites)),
+        int(win_size),
+        int(fail),
+    )
+    names = triplet.names
+    return [
+        (
+            names[rec_idx],
+            [names[parent_idx] for parent_idx in parent_idxs],
+            start,
+            end,
+            pvalue,
+        )
+        for rec_idx, parent_idxs, start, end, pvalue in raw_results
+    ]
+
+
+def chimaera_execute(triplet, win_size, fail):
+    if not HAS_RUST:
+        return None
+    raw_results = _rust.chimaera_execute(
+        _as_bytes(triplet.sequences[0]),
+        _as_bytes(triplet.sequences[1]),
+        _as_bytes(triplet.sequences[2]),
+        list(map(int, triplet.info_sites)),
+        list(map(int, triplet.poly_sites)),
+        int(win_size),
+        int(fail),
+    )
+    names = triplet.names
+    return [
+        (
+            names[rec_idx],
+            [names[parent_idx] for parent_idx in parent_idxs],
+            start,
+            end,
+            pvalue,
+        )
+        for rec_idx, parent_idxs, start, end, pvalue in raw_results
+    ]
+
+
+def siscan_shuffle_zscore(parent1, parent2, recombinant, out, ps_ind, permutations, seed):
+    if not HAS_RUST:
+        return None
+    return _rust.siscan_shuffle_zscore(
+        _as_bytes(parent1),
+        _as_bytes(parent2),
+        _as_bytes(recombinant),
+        _as_bytes(out),
+        bool(ps_ind[0]),
+        int(ps_ind[1]),
+        int(permutations),
+        int(seed),
+    )
+
+
+def siscan_window_zscores(sequences, out, align_len, win_size, step_size, permutations, seed):
+    if not HAS_RUST:
+        return None
+    return _rust.siscan_window_zscores(
+        _as_bytes(sequences[0]),
+        _as_bytes(sequences[1]),
+        _as_bytes(sequences[2]),
+        _as_bytes(out),
+        int(align_len),
+        int(win_size),
+        int(step_size),
+        int(permutations),
+        int(seed),
+    )
+
+
+def bootscan_distances(query_window, ref_window, rand_indices):
+    if not HAS_RUST:
+        return None
+    query_rows = [_as_bytes(row) for row in query_window]
+    ref_rows = [] if ref_window is None else [_as_bytes(row) for row in ref_window]
+    return _rust.bootscan_distances(query_rows, ref_rows, list(map(int, rand_indices)))
+
+
+def bootscan_distance_replicates(query_window, ref_window, rand_index_sets):
+    if not HAS_RUST:
+        return None
+    query_rows = [_as_bytes(row) for row in query_window]
+    ref_rows = [] if ref_window is None else [_as_bytes(row) for row in ref_window]
+    index_sets = [list(map(int, indices)) for indices in rand_index_sets]
+    return _rust.bootscan_distance_replicates(query_rows, ref_rows, index_sets)
+
+
+def merge_breakpoints(raw_results):
+    if not HAS_RUST:
+        return None
+    try:
+        numeric_results = [
+            (rec, list(parents), int(start), int(end), float(pvalue))
+            for rec, parents, start, end, pvalue in raw_results
+        ]
+    except (TypeError, ValueError):
+        return None
+    return [
+        (rec, tuple(parents), start, end, pvalue)
+        for rec, parents, start, end, pvalue in _rust.merge_breakpoints_numeric(numeric_results)
+    ]

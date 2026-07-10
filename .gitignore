@@ -1,5 +1,9 @@
 dist/
 .idea/
 build/
-openrdp/
+.venv/
+target/
+__pycache__/
+*.py[cod]
+*.so
 *egg-info/

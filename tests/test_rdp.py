@@ -3,6 +3,7 @@ import os
 import unittest
 import numpy as np
 
+from openrdp import backend
 from openrdp.common import TripletGenerator, read_fasta, merge_breakpoints, Triplet
 from openrdp.rdp import RdpMethod
 
@@ -124,6 +125,30 @@ class TestRdpMethod(unittest.TestCase):
         no_id = RdpMethod(align, ['1', '2', '3'])
 
         expected_trps = (0.0, 0.0, 0.0)
+
+    def test_execute_rust_matches_python_fallback(self):
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+
+        settings = {'max_pvalue': '1.0', 'reference_sequence': 'None', 'window_size': '6',
+                    'min_identity': '0', 'max_identity': '100'}
+        rust_method = RdpMethod(self.short_align, settings=settings)
+        python_method = RdpMethod(self.short_align, settings=settings)
+        original = backend.HAS_RUST
+        try:
+            backend.HAS_RUST = True
+            for trp in self.short_triplets:
+                rust_method.execute(trp)
+            backend.HAS_RUST = False
+            for trp in self.short_triplets:
+                python_method.execute(trp)
+        finally:
+            backend.HAS_RUST = original
+
+        self.assertEqual(len(python_method.raw_results), len(rust_method.raw_results))
+        for expected, observed in zip(python_method.raw_results, rust_method.raw_results):
+            self.assertEqual(expected[:4], observed[:4])
+            self.assertAlmostEqual(expected[4], observed[4])
 
     # def test_execute_short(self):
     #     expected = [('A', ('B', 'E'), 11, 14, 2.682960024379628),

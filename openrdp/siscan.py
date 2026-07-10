@@ -6,6 +6,7 @@ from scipy.signal import find_peaks
 from scipy.stats import norm
 
 from .common import identify_recombinant, find_parent
+from . import backend
 
 
 class Siscan:
@@ -53,6 +54,7 @@ class Siscan:
 
         self.pvalue_perm_num = int(settings['pvalue_perm_num'])
         self.scan_perm_num = int(settings['scan_perm_num'])
+        self.random_seed = int(settings.get('random_seed', 3))
 
     def validate_options(self, align):
         """
@@ -77,49 +79,7 @@ class Siscan:
 
     @staticmethod
     def count_patterns(seq_array):
-        a, b, c, d = seq_array
-
-        pat_counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-
-        ab = a == b
-        bc = b == c
-        ac = a == c
-        ad = a == d
-        cd = c == d
-        bd = b == d
-
-        # 1 ~ 2 ~ 3 ~ 4
-        pat_counts[0] = np.sum(np.logical_not(ab) & np.logical_not(ac) & np.logical_not(ad) & np.logical_not(bc) & np.logical_not(bd) & np.logical_not(cd))
-        # 1 = 2 ~ 3 ~ 4
-        pat_counts[1] = np.sum(ab & np.logical_not(ac) & np.logical_not(ad) & np.logical_not(cd))
-        # 1 = 3 ~ 2 ~ 4
-        pat_counts[2] = np.sum(ac & np.logical_not(ab) & np.logical_not(ad) & np.logical_not (bd))
-        # 1 = 4 ~ 2 ~ 3
-        pat_counts[3] = np.sum(ad & np.logical_not(ab) & np.logical_not(ac) & np.logical_not (bc))
-        # 2 = 3 ~ 1 ~ 4
-        pat_counts[4] = np.sum(bc & np.logical_not(ab) & np.logical_not(bd) & np.logical_not(ad))
-        # 2 = 4 ~ 1 ~ 3
-        pat_counts[5] = np.sum(bd & np.logical_not(ab) & np.logical_not(bc) & np.logical_not (ac))
-        # 3 = 4 ~ 1 ~ 2
-        pat_counts[6] = np.sum(cd & np.logical_not(bc) & np.logical_not(ac) & np.logical_not(ab))
-        # 1 = 2 ~ 3 = 4
-        pat_counts[7] = np.sum(ab & cd & np.logical_not(bc))
-        # 1 = 3 ~ 2 = 4
-        pat_counts[8] = np.sum(ac & bd & np.logical_not(bc))
-        # 1 = 4 ~ 2 = 3
-        pat_counts[9] = np.sum(ad & bc & np.logical_not(ab))
-        # 1 = 2 = 3 ~ 4
-        pat_counts[10] = np.sum(ab & bc & np.logical_not(ad))
-        # 1 = 2 = 4 ~ 3
-        pat_counts[11] = np.sum(ab & bd & np.logical_not(ac))
-        # 1 = 3 = 4 ~ 2
-        pat_counts[12] = np.sum(ac & cd & np.logical_not(ab))
-        # 2 = 3 = 4 ~ 1
-        pat_counts[13] = np.sum(bc & cd & np.logical_not(ab))
-        # 1 = 2 = 3 = 4
-        pat_counts[14] = np.sum(ab & bc & ad)
-
-        return pat_counts
+        return backend.siscan_count_patterns(seq_array)
 
     @staticmethod
     def sum_pattern_counts(pat_counts):
@@ -246,6 +206,13 @@ class Siscan:
         return zscore for the final p-value
         """
 
+        if self.scan_perm_num >= 50:
+            rust_zscore = backend.siscan_shuffle_zscore(
+                parent1, parent2, recombinant, out, ps_ind, self.scan_perm_num, 1
+            )
+            if rust_zscore is not None:
+                return rust_zscore
+
         #TODO find a way to not calculate all numbers and just find the one you care about
         seqs = [parent1, parent2, recombinant, out]
         seqs = list(map(np.array, seqs))
@@ -313,73 +280,80 @@ class Siscan:
         random.seed(random_seed)
         np.random.seed(random_seed)
 
-        # Initialize list to map z_values to window positions
-        z_pattern_values = [[None for i in range(14)] for j in range(triplet.sequences.shape[1])]
-        z_sum_values = [[None for i in range(9)] for j in range(triplet.sequences.shape[1])] 
-
         # Create the fourth sequence through horizontal randomization
         selected_seq = random.choice((0, 1, 2))
         out = triplet.sequences[selected_seq]
         np.random.shuffle(out)
 
-        # Based on leading edge of the window
-        for window in range(0, self.align.shape[1], self.step_size):
-            win_end = window + self.win_size
-            
-            # shouldn't run if it doesn't get plotted
-            # TODO check if this is the right way to handle it and not to just put at end
-            if (window + win_end)//2 >= len(z_pattern_values):
-                continue
+        window_scores = backend.siscan_window_zscores(
+            triplet.sequences, out, triplet.sequences.shape[1], self.win_size,
+            self.step_size, self.scan_perm_num, random_seed,
+        )
+        if window_scores is not None:
+            z_pattern_values, z_sum_values = window_scores
+        else:
+            # Initialize list to map z_values to window positions
+            z_pattern_values = [[None for i in range(14)] for j in range(triplet.sequences.shape[1])]
+            z_sum_values = [[None for i in range(9)] for j in range(triplet.sequences.shape[1])]
 
-            # Label sequences
-            a = triplet.sequences[0][window: win_end]
-            b = triplet.sequences[1][window: win_end]
-            c = triplet.sequences[2][window: win_end]
-            d = out[window: win_end]
-
-            # (1) Count number of positions within a window that conform to each pattern
-            seq_array = np.array([a, b, c, d])
-            pat_counts = self.count_patterns(seq_array)
-
-            # (2) Sum counts where 2 sequences are identical 
-            # RDP5 does 2 and three together along with permutations
-            sum_pat_counts = self.sum_pattern_counts(pat_counts)
-
-            # (4) Create 4 vertically randomized sequences (steps 1 and 2 + 3 [as per RDP5]), repeat for 100 times
-            p_counts = []
-            sum_p_counts = []
-            for i in range(self.scan_perm_num):
-
-                # Generate 4 vertically randomized sequences (shuffle the values in the columns)
-                a1 = np.apply_along_axis(np.random.permutation, 0, seq_array)
-
-                # Count number of patterns and sum counts
-                curr_p = self.count_patterns(a1)
-                p_counts.append(curr_p)
-                curr_s = self.sum_pattern_counts(curr_p)
-                sum_p_counts.append(curr_s)
- 
-            # (5) Calculate Z-scores for each pattern and sum of patterns for each window, position should be middle of window            
-            pop_mean_pcounts = np.mean(p_counts, axis=0) # array of [mean pat 1, mean pat 2, ...]
-            pop_mean_patsum = np.mean(sum_p_counts, axis=0)
-            pop_std_pcounts = np.std(p_counts, axis=0)
-            pop_std_patsum = np.std(sum_p_counts, axis=0)
-
-            z_pat_counts = [0 for i in pat_counts]
-            for num, value in enumerate(pat_counts): # if none it will give error
-                if pop_std_pcounts[num] == 0:
+            # Based on leading edge of the window
+            for window in range(0, self.align.shape[1], self.step_size):
+                win_end = window + self.win_size
+                
+                # shouldn't run if it doesn't get plotted
+                # TODO check if this is the right way to handle it and not to just put at end
+                if (window + win_end)//2 >= len(z_pattern_values):
                     continue
-                z_pat_counts[num] = (value - pop_mean_pcounts[num]) / pop_std_pcounts[num]
 
-            z_sum_counts = [0 for i in sum_pat_counts]
-            for num, value in enumerate(sum_pat_counts):
-                if pop_std_patsum[num] == 0:
-                    continue
-                z_sum_counts[num] = (value - pop_mean_patsum[num]) / pop_std_patsum[num]
+                # Label sequences
+                a = triplet.sequences[0][window: win_end]
+                b = triplet.sequences[1][window: win_end]
+                c = triplet.sequences[2][window: win_end]
+                d = out[window: win_end]
 
-            # update to total by middle of window
-            z_pattern_values[(window + win_end)//2] = z_pat_counts
-            z_sum_values[(window + win_end)//2] = z_sum_counts
+                # (1) Count number of positions within a window that conform to each pattern
+                seq_array = np.array([a, b, c, d])
+                pat_counts = self.count_patterns(seq_array)
+
+                # (2) Sum counts where 2 sequences are identical 
+                # RDP5 does 2 and three together along with permutations
+                sum_pat_counts = self.sum_pattern_counts(pat_counts)
+
+                # (4) Create 4 vertically randomized sequences (steps 1 and 2 + 3 [as per RDP5]), repeat for 100 times
+                p_counts = []
+                sum_p_counts = []
+                for i in range(self.scan_perm_num):
+
+                    # Generate 4 vertically randomized sequences (shuffle the values in the columns)
+                    a1 = np.apply_along_axis(np.random.permutation, 0, seq_array)
+
+                    # Count number of patterns and sum counts
+                    curr_p = self.count_patterns(a1)
+                    p_counts.append(curr_p)
+                    curr_s = self.sum_pattern_counts(curr_p)
+                    sum_p_counts.append(curr_s)
+      
+                # (5) Calculate Z-scores for each pattern and sum of patterns for each window, position should be middle of window            
+                pop_mean_pcounts = np.mean(p_counts, axis=0) # array of [mean pat 1, mean pat 2, ...]
+                pop_mean_patsum = np.mean(sum_p_counts, axis=0)
+                pop_std_pcounts = np.std(p_counts, axis=0)
+                pop_std_patsum = np.std(sum_p_counts, axis=0)
+
+                z_pat_counts = [0 for i in pat_counts]
+                for num, value in enumerate(pat_counts): # if none it will give error
+                    if pop_std_pcounts[num] == 0:
+                        continue
+                    z_pat_counts[num] = (value - pop_mean_pcounts[num]) / pop_std_pcounts[num]
+
+                z_sum_counts = [0 for i in sum_pat_counts]
+                for num, value in enumerate(sum_pat_counts):
+                    if pop_std_patsum[num] == 0:
+                        continue
+                    z_sum_counts[num] = (value - pop_mean_patsum[num]) / pop_std_patsum[num]
+
+                # update to total by middle of window
+                z_pattern_values[(window + win_end)//2] = z_pat_counts
+                z_sum_values[(window + win_end)//2] = z_sum_counts
 
         # extract the patterns and sums according to which patterns are describing each pattern 
         seq_1_2, seq_1_3, seq_2_3 = [], [], []

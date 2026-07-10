@@ -4,6 +4,7 @@ import numpy as np
 from itertools import combinations
 from scipy.stats import binom
 import math
+from . import backend
 
 
 class RdpMethod:
@@ -103,11 +104,7 @@ class RdpMethod:
                   list, binary vector of identity between sequences B and C
                   list, binary vector of identity between sequences A and C
         """
-        # FIXME: all sequences should probably have the same length...
-        a_b = [int(reg_ab[0, i] == reg_ab[1, i]) for i in range(reg_ab.shape[1])]
-        b_c = [int(reg_bc[0, i] == reg_bc[1, i]) for i in range(reg_bc.shape[1])]
-        a_c = [int(reg_ac[0, i] == reg_ac[1, i]) for i in range(reg_ac.shape[1])]
-        return a_b, b_c, a_c
+        return backend.pairwise_identity(reg_ab, reg_bc, reg_ac)
         
         
     def execute(self, triplet):
@@ -119,6 +116,11 @@ class RdpMethod:
         
         # total number of triplets - to adjust for multiple comparisons?
         G = sum(1 for _ in combinations(range(self.align.shape[0]), 3))
+
+        rust_results = backend.rdp_execute(triplet, self.win_size, self.min_id, self.max_id, G)
+        if rust_results is not None:
+            self.raw_results.extend(rust_results)
+            return
 
         # Get the three pairs of sequences from alignment of phylogenetically informative sites
         ab = np.array([triplet.info_sites_align[0], triplet.info_sites_align[1]])

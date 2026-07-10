@@ -5,6 +5,7 @@ from io import StringIO
 import numpy as np
 
 from openrdp.common import TripletGenerator, read_fasta, merge_breakpoints
+from openrdp import backend
 from openrdp.maxchi import MaxChi
 
 
@@ -172,6 +173,30 @@ class TestMaxChi(unittest.TestCase):
         expected = [[0, 100, 100], [0, 100, 100], [0, 200, 200]]
         result = MaxChi.compute_contingency_table(reg1_right, reg2_right, reg1_left, reg2_left)
         self.assertEqual(expected, result.tolist())
+
+    def test_execute_rust_matches_python_fallback(self):
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+
+        settings = {'max_pvalue': '1.0', 'win_size': '6', 'strip_gaps': 'False',
+                    'fixed_win_size': 'True', 'num_var_sites': '5', 'frac_var_sites': '0.1'}
+        rust_method = MaxChi(self.short_align, settings=settings)
+        python_method = MaxChi(self.short_align, settings=settings)
+        original = backend.HAS_RUST
+        try:
+            backend.HAS_RUST = True
+            for trp in self.short_triplets:
+                rust_method.execute(trp)
+            backend.HAS_RUST = False
+            for trp in self.short_triplets:
+                python_method.execute(trp)
+        finally:
+            backend.HAS_RUST = original
+
+        self.assertEqual(len(python_method.raw_results), len(rust_method.raw_results))
+        for expected, observed in zip(python_method.raw_results, rust_method.raw_results):
+            self.assertEqual(expected[:4], observed[:4])
+            self.assertAlmostEqual(expected[4], observed[4])
 
 
 if __name__ == '__main__':
