@@ -316,6 +316,7 @@ class Scanner:
 
 
         if nprocs == 1:
+            bootscan_dists_by_window = None
             if 'bootscan' in self.methods:
                 if bootset:
                     boot = aliases['bootscan']['method'](self.alignment, settings = bootset,
@@ -323,10 +324,15 @@ class Scanner:
                 else:
                     boot = aliases['bootscan']['method'](self.alignment,
                                                         verbose=self.verbose, ref_align=self.ref_align if ref_file else None)
-                temp = []
-                for i in range(0, self.alignment.shape[1], boot.step_size):
-                    temp.append(boot.scan(i))
-                boot.dt_matrix_file = boot.collate_scanning_phase(temp) 
+                # Single-process fast path: keep bootstrap-replicate distance
+                # arrays in memory instead of round-tripping them through
+                # per-window HDF5 temp files (that file-based design exists
+                # only to support the MPI path below, where results must be
+                # serialized between worker processes; see
+                # Bootscan.scan_in_memory's docstring).
+                bootscan_dists_by_window = [
+                    boot.scan_in_memory(i) for i in range(0, self.alignment.shape[1], boot.step_size)
+                ]
                 tmethods.update({'bootscan': boot})
 
             temp = [] # just for bootscan
@@ -334,7 +340,7 @@ class Scanner:
                 self.print("Scanning triplet {} / {}".format(trp_count + 1, total_num_trps))
                 for alias, tmethod in tmethods.items():
                     if alias == 'bootscan':
-                        temp.append(tmethod.execute((trp_count, triplet)))
+                        temp.append(tmethod.execute_in_memory((trp_count, triplet), bootscan_dists_by_window))
                     elif alias == 'siscan':
                         tmethod.execute(triplet, tree = tree, random_seed=self.seed)
                     elif alias in ('maxchi', 'chimaera'):
@@ -344,9 +350,6 @@ class Scanner:
 
             if 'bootscan' in self.methods:
                 tmethods['bootscan'].raw_results = [l for j in temp for l in j]
-
-                if os.path.exists(tmethods['bootscan'].dt_matrix_file):
-                    os.remove(tmethods['bootscan'].dt_matrix_file)
 
             for alias, tmethod in tmethods.items():
                 if not isinstance(tmethod.raw_results, list):
