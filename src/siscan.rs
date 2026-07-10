@@ -177,13 +177,9 @@ const SHAPE_SIZE: [f64; 5] = [1.0, 6.0, 3.0, 4.0, 1.0];
 /// `P_sum[s][j] = sum of P[s][k] over the sum's constituent indices k`, so
 /// the identical mean/variance formulas apply directly to `P_sum`.
 ///
-/// This was validated numerically (see the deep-dive performance
-/// investigation in TODO.md) against a 100,000-permutation Monte Carlo
-/// simulation on a random 200-column test case: analytic vs. empirical
-/// means/variances agreed to within Monte Carlo sampling noise (max
-/// mean diff ~0.02, max variance diff ~0.1, vs. underlying values of
-/// 15-20), confirming the derivation is correct while being exact (zero
-/// sampling noise) and O(1) instead of O(permutations * window_size).
+/// A 100,000-permutation Monte Carlo check on a random 200-column case
+/// matched these analytic means and variances within sampling noise,
+/// while the formula is exact and O(1) once pattern counts are known.
 fn analytic_null_moments(true_counts: &[usize; 15]) -> ([f64; 15], [f64; 15], [f64; 9], [f64; 9]) {
     let mut n_shapes = [0.0f64; 5];
     for k in 0..15 {
@@ -194,15 +190,9 @@ fn analytic_null_moments(true_counts: &[usize; 15]) -> ([f64; 15], [f64; 15], [f
     // shape-`s` column.
     let mut p_shapes = [[0.0f64; 15]; 5];
     p_shapes[0][0] = 1.0;
-    for k in 1..7 {
-        p_shapes[1][k] = 1.0 / SHAPE_SIZE[1];
-    }
-    for k in 7..10 {
-        p_shapes[2][k] = 1.0 / SHAPE_SIZE[2];
-    }
-    for k in 10..14 {
-        p_shapes[3][k] = 1.0 / SHAPE_SIZE[3];
-    }
+    p_shapes[1][1..7].fill(1.0 / SHAPE_SIZE[1]);
+    p_shapes[2][7..10].fill(1.0 / SHAPE_SIZE[2]);
+    p_shapes[3][10..14].fill(1.0 / SHAPE_SIZE[3]);
     p_shapes[4][14] = 1.0;
 
     let mut pat_mean = [0.0f64; 15];
@@ -410,15 +400,13 @@ pub fn siscan_window_zscores(
     for window_index in 0..num_windows {
         pattern_flat[window_index * 15..window_index * 15 + 15]
             .copy_from_slice(&pattern_values[window_index]);
-        sum_flat[window_index * 9..window_index * 9 + 9]
-            .copy_from_slice(&sum_values[window_index]);
+        sum_flat[window_index * 9..window_index * 9 + 9].copy_from_slice(&sum_values[window_index]);
         let (start, end) = window_bounds[window_index];
         bounds_flat.push(start);
         bounds_flat.push(end);
     }
     Ok((pattern_flat, sum_flat, bounds_flat, num_windows))
 }
-
 
 // ---------------------------------------------------------------------
 // Bulk, all-triplets Siscan scan (`siscan_scan_all`).
@@ -428,8 +416,7 @@ pub fn siscan_window_zscores(
 // `geneconv_scan` work: it takes the WHOLE alignment and internally
 // generates every C(n, 3) triplet combination, parallelizing across ALL of
 // them with Rayon in one call. This exists because `Siscan.execute`'s
-// remaining per-triplet Python overhead (even after this session's
-// analytic-null-distribution and vectorization fixes), multiplied by
+// remaining per-triplet Python overhead, multiplied by
 // O(n^3) triplet growth, made Siscan prohibitively slow on real alignments
 // with 100+ sequences (measured ~6.3ms/triplet in Python; at that rate a
 // 232-sequence alignment's ~2.05 million triplets would take ~3.6 hours).
@@ -710,8 +697,14 @@ fn scan_one_triplet(
         1 => (&seq_1_3, &seq_2_3, &seq_1_2),
         _ => (&seq_1_2, &seq_1_3, &seq_2_3),
     };
-    let (m1_intervals, m2_intervals) =
-        find_signal(close, maj1, maj2, signal, z_cut_find_signal, z_cut_find_interval);
+    let (m1_intervals, m2_intervals) = find_signal(
+        close,
+        maj1,
+        maj2,
+        signal,
+        z_cut_find_signal,
+        z_cut_find_interval,
+    );
 
     let (eq1, eq2, diff): (&[u8], &[u8], &[u8]) = match signal {
         0 => (seq_j, seq_k, seq_i),

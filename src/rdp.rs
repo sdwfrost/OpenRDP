@@ -92,7 +92,7 @@ fn rdp_execute_core(
     let seqs = [seq0, seq1, seq2];
     let mut results = vec![];
     for (start, end) in regions {
-        if end == 0 || start >= info_sites.len() || end - 1 >= info_sites.len() {
+        if end == 0 || start >= info_sites.len() || end > info_sites.len() {
             continue;
         }
         let left = info_sites[start];
@@ -173,11 +173,8 @@ pub fn rdp_execute_all(
     let results: Vec<(String, Vec<String>, usize, usize, f64)> = idxs
         .into_par_iter()
         .flat_map_iter(|(i, j, k)| {
-            let (_, info_sites) = triplet_site_indices_serial(
-                &seqs_ref[i],
-                &seqs_ref[j],
-                &seqs_ref[k],
-            );
+            let (_, info_sites) =
+                triplet_site_indices_serial(&seqs_ref[i], &seqs_ref[j], &seqs_ref[k]);
             let trio = [i, j, k];
             rdp_execute_core(
                 &seqs_ref[i],
@@ -219,15 +216,13 @@ mod tests {
         // Whole-alignment common-match prevalence is 4/10, while every
         // position in the called [6,10) interval is common. The exact tail
         // is 0.4^4 and the multiplicity factor is 10*10/4, yielding 0.64.
-        let p = region_pvalue(b"AAAAAAAAAA", b"CCCCCCCCCC", b"GGGGGGAAAA", 6, 10, 10)
-            .unwrap();
+        let p = region_pvalue(b"AAAAAAAAAA", b"CCCCCCCCCC", b"GGGGGGAAAA", 6, 10, 10).unwrap();
         assert!((p - 0.64).abs() < 1e-12, "got {p}");
     }
 
     #[test]
     fn region_pvalue_is_a_probability() {
-        let p = region_pvalue(b"AAAAAAAAAA", b"CCCCCCCCCC", b"AAAAAAAAAA", 1, 2, 100)
-            .unwrap();
+        let p = region_pvalue(b"AAAAAAAAAA", b"CCCCCCCCCC", b"AAAAAAAAAA", 1, 2, 100).unwrap();
         assert!((0.0..=1.0).contains(&p), "got {p}");
     }
 }

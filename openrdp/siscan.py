@@ -348,7 +348,6 @@ class Siscan:
         if rust_zscore is not None:
             return rust_zscore
 
-        #TODO find a way to not calculate all numbers and just find the one you care about
         seqs = [parent1, parent2, recombinant, out]
         seqs = list(map(np.array, seqs))
         ps, ind = ps_ind
@@ -494,8 +493,6 @@ class Siscan:
             for ind, (start, end, signal, lr) in enumerate(signals):
                 a,b,c = triplet.sequences
 
-                # TODO make sequence d an outgroup rather than randomized sequences of the three
-                # this is a much cleaner way
                 sequence_orders = [
                     (b, c, a),
                     (a, c, b),
@@ -506,8 +503,7 @@ class Siscan:
                 start = self.adjust_nt_f(x, y, z, window_bounds[start][0], window_bounds[end][1])
                 end = self.adjust_nt_r(x, y, z, window_bounds[end][1], start)
                 
-                # if the window does not continue, don't draw new window and discard
-                # TODO: in second thought, I have no idea if this is right or not, need to check
+                # A single-site hit cannot define a recombination interval.
                 if end == start:
                     continue 
 
@@ -528,8 +524,8 @@ class Siscan:
         overhead (`find_signal`/numpy conversions/etc.) once per triplet
         from a Python loop. That per-triplet cost, multiplied by O(n^3)
         triplet growth, made Siscan prohibitively slow on real alignments
-        with 100+ sequences (measured ~6.3ms/triplet even after this
-        session's analytic-null-distribution and vectorization fixes; a
+        with 100+ sequences (measured ~6.3ms/triplet after the
+        analytic-null-distribution and vectorization fixes; a
         232-sequence alignment's ~2.05 million triplets would take ~3.6
         hours at that rate). See `siscan_scan_all`'s doc comment in
         src/siscan.rs for the full port derivation and the exact

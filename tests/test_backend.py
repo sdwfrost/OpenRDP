@@ -6,6 +6,12 @@ from openrdp import backend
 
 
 class TestRustBackend(unittest.TestCase):
+    def test_as_bytes_handles_explicit_unicode_byte_order(self):
+        expected = b"ACGT"
+        for byte_order in ("<", ">"):
+            array = np.array(list("ACGT"), dtype=f"{byte_order}U1")
+            self.assertEqual(expected, backend._as_bytes(array))
+
     def test_backend_kernels_match_python_shapes(self):
         self.assertEqual(0.25, backend.percent_diff(np.array(list("ACGT")), np.array(list("ACGA"))))
         self.assertEqual(
@@ -118,6 +124,8 @@ class TestRustBackend(unittest.TestCase):
             self.assertLessEqual(float(pvalue), 1.0)
 
     def test_merge_breakpoints_numeric(self):
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
         raw_results = [
             ("R", ("B", "A"), 1, 5, 0.1),
             ("R", ("A", "B"), 4, 9, 0.2),

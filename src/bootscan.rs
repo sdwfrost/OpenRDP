@@ -142,7 +142,11 @@ fn bootscan_support_for_triplet(
         let (mut ab_wins, mut bc_wins, mut ac_wins) = (0usize, 0usize, 0usize);
         for r in 0..num_replicates {
             let base = r * num_pairs;
-            match argmin3([matrix[base + ab_idx], matrix[base + bc_idx], matrix[base + ac_idx]]) {
+            match argmin3([
+                matrix[base + ab_idx],
+                matrix[base + bc_idx],
+                matrix[base + ac_idx],
+            ]) {
                 0 => ab_wins += 1,
                 1 => bc_wins += 1,
                 _ => ac_wins += 1,

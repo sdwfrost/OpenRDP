@@ -324,7 +324,7 @@ def upgma(headers, matrix, sizes=None):
     sizes[x] = new_size
     sizes.pop(y)
 
-    return upgma(headers, new_matrix, sizes)        
+    return upgma(headers, new_matrix, sizes)
     
 def find_min(matrix):
     smallest = np.inf

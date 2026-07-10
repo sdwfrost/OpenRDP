@@ -1,4 +1,3 @@
-import _io
 import sys
 import os
 import configparser
@@ -10,15 +9,18 @@ from scipy.special import comb as ncomb
 from openrdp import __path__ as basepath
 from openrdp.bootscan import Bootscan
 from openrdp.chimaera import Chimaera
-from openrdp.common import TripletGenerator, Triplet, read_fasta
+from openrdp.common import (
+    TripletGenerator,
+    merge_breakpoints,
+    read_fasta,
+    setup_upgma,
+    upgma,
+)
 from openrdp.geneconv import GeneConv
 from openrdp.maxchi import MaxChi
 from openrdp.rdp import RdpMethod
 from openrdp.siscan import Siscan
 from openrdp.threeseq import ThreeSeq
-from openrdp.common import *
-
-
 # list of all recombination detection methods
 aliases = {
     'geneconv': {'key': "Geneconv", 'method': GeneConv},
@@ -135,13 +137,6 @@ class Scanner:
         :param methods:  tuple, names of methods to setup and run
         :param verbose:  bool, if True, type console messages
         """
-        # Check that the OS is valid
-        sp = sys.platform
-        if sp not in ['win32', 'cygwin', 'darwin', 'linux']:
-            print(f"Error: binaries do not support {sp} - please contact "
-                  f"the developers at https://github.com/PoonLab/OpenRDP.")
-            sys.exit()
-
         if methods is None:
             methods = list(aliases.keys())
         self.methods = methods
@@ -298,20 +293,19 @@ class Scanner:
                         ' and '.join(ignored), 'es' if len(ignored) == 1 else ''),
                     stacklevel=2)
 
+        bootset = (
+            dict(self.config.items(aliases['bootscan']['key']))
+            if 'bootscan' in self.methods
+            else None
+        )
         tmethods = {}
         for alias, a in aliases.items():
-            
-            # handle bootsacn with mpi, not here
-            if alias in ['threeseq', 'geneconv'] or alias not in self.methods:
+            # Bootscan is constructed once its serial/MPI execution mode is
+            # known below.
+            if alias in ('threeseq', 'geneconv', 'bootscan') or alias not in self.methods:
                 continue
 
             self.print(f"Setting up {alias} analysis...")
-            
-            if alias == 'bootscan':
-                if self.config:
-                    bootset = dict(self.config.items(a['key']))
-                else:
-                    bootset = None
 
             if self.config:
                 settings = dict(self.config.items(a['key']))
@@ -349,21 +343,13 @@ class Scanner:
             my_rank = 0
 
         
-        # stops them from running over and over in every process
-        # Run methods with external binaries
+        tree = None
+        # Run whole-alignment methods only on rank 0.
         if my_rank == 0: 
-
-            # do upgma clustering to find major and minor parents
-            tree, upgma_mat = setup_upgma(self.alignment, self.seq_names)
-            tree, upgma_mat = upgma(tree, upgma_mat)
-
-            # debugging            
-            # def dfs(node):
-            #     print(node.name, node.dist, node.p_dist)
-            #     if not node.terminal:
-            #         dfs(node.left)
-            #         dfs(node.right)
-            # dfs(tree[0])
+            # Only Siscan's non-reference mode uses the UPGMA tree.
+            if 'siscan' in self.methods and not ref_file:
+                tree_nodes, upgma_matrix = setup_upgma(self.alignment, self.seq_names)
+                tree, _ = upgma(tree_nodes, upgma_matrix)
 
             if 'threeseq' in self.methods:
                 three_seq = ThreeSeq(infile)
@@ -521,12 +507,8 @@ class Scanner:
 
 
         elif nprocs > 1:
-            # make everyone get the tree so siscan can run
-            if not my_rank == 0:
-                tree = None
-
-            comm.Barrier()
-            tree = comm.bcast(tree, root=0)
+            if 'siscan' in tmethods and not ref_file:
+                tree = comm.bcast(tree, root=0)
 
             if 'bootscan' in self.methods:
                 if bootset:
@@ -563,29 +545,25 @@ class Scanner:
                 tmethods.update({'bootscan': boot})
 
             temp = [] # hold all results from execute
-            for trp_count in range(total_num_trps):
-                if trp_count % nprocs == my_rank:
-                    triplet = next(triplets)
-                    if self.verbose:
-                        self.print("Scanning triplet {} / {}".format(trp_count + 1, total_num_trps))
-                    for alias, tmethod in tmethods.items():
-                        if alias == 'bootscan':
-                            temp.append(tmethod.execute((trp_count, triplet)))
-                        elif alias == 'siscan':
-                            tmethod.execute(triplet, tree=tree, random_seed = self.seed)
-                        elif alias in ('maxchi', 'chimaera'):
-                            tmethod.execute(triplet, fail=self.fail)
-                        else:
-                            tmethod.execute(triplet)
-                else:
-                    # Skip past this triplet's indices without building the
-                    # (relatively expensive) Triplet object -- see
-                    # TripletGenerator.skip's docstring in openrdp/common.py.
-                    # Previously every rank built EVERY triplet (via the shared
-                    # `for trp_count, triplet in enumerate(triplets):` iteration)
-                    # even though it only ever used its own 1/nprocs share,
-                    # defeating the point of MPI-parallelizing this phase.
-                    triplets.skip()
+            if tmethods:
+                for trp_count in range(total_num_trps):
+                    if trp_count % nprocs == my_rank:
+                        triplet = next(triplets)
+                        if self.verbose:
+                            self.print("Scanning triplet {} / {}".format(trp_count + 1, total_num_trps))
+                        for alias, tmethod in tmethods.items():
+                            if alias == 'bootscan':
+                                temp.append(tmethod.execute((trp_count, triplet)))
+                            elif alias == 'siscan':
+                                tmethod.execute(triplet, tree=tree, random_seed = self.seed)
+                            elif alias in ('maxchi', 'chimaera'):
+                                tmethod.execute(triplet, fail=self.fail)
+                            else:
+                                tmethod.execute(triplet)
+                    else:
+                        # Advance indices without building a Triplet for
+                        # work assigned to another rank.
+                        triplets.skip()
 
             if 'bootscan' in self.methods:
                 # manual execute_all()

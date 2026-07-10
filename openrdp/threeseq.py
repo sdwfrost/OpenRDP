@@ -3,6 +3,8 @@ import os
 from functools import lru_cache
 from itertools import combinations
 
+import numpy as np
+
 from openrdp.common import merge_breakpoints, read_fasta
 from openrdp import backend
 
@@ -82,37 +84,70 @@ class ThreeSeq:
         return best
 
     @staticmethod
-    @lru_cache(maxsize=None)
-    def _hgrw_avoiding_count(m, n, k):
-        @lru_cache(maxsize=None)
-        def count(up, down, height, max_height):
-            if up == m and down == n:
-                return 1
-            total = 0
-            if up < m:
-                new_height = height + 1
-                total += count(up + 1, down, new_height, max(max_height, new_height))
-            if down < n:
-                new_height = height - 1
-                if max_height - new_height < k:
-                    total += count(up, down + 1, new_height, max_height)
-            return total
-        return count(0, 0, 0, 0)
+    def _hgrw_exact_tail(m, n, k):
+        """
+        Exact ``P(max drawdown >= k)`` for a uniformly random arrangement of
+        ``m`` up-steps and ``n`` down-steps.
 
-    # Threshold (in m+n) below which we use the exact combinatorial DP
-    # (_hgrw_avoiding_count) instead of a large-sample approximation.
-    #
-    # Black-box validated against the real 3seq.macOS binary: for a
-    # table-exact case (m=32, n=84, k=71) our exact DP gives ~2.4925e-11,
-    # matching 3Seq's own reported uncorrected p-value (~2.5e-11) almost
-    # exactly. The DP is O(m*n*range) via memoization; empirically it takes
-    # ~0.3s at m=n=150, ~1.5s at m=n=250, and ~7.3s at m=n=400 on this
-    # machine. 250 was chosen as a practical balance: keeps most per-triplet
-    # calls under ~2s while covering the exact range far beyond the previous
-    # (untested) cutoff of 80. (The Rust backend's iterative, non-recursive
-    # DP is dramatically faster and uses a much higher threshold -- 3000 --
-    # see EXACT_THRESHOLD in src/threeseq.rs.)
-    EXACT_THRESHOLD = 250
+        This is the NumPy-vectorized equivalent of Rust's drop-state dynamic
+        program in ``src/threeseq.rs``. It propagates hypergeometric
+        transition probabilities directly and accumulates probability mass
+        when a path first reaches the threshold, avoiding both arbitrary-
+        precision path counts and cancellation from ``1 - surviving_mass``.
+        The state is ``(up_steps, current_drawdown)``; drawdowns at or above
+        ``k`` are absorbed into ``exceeded``.
+        """
+        if k <= 0 or m == 0 or n == 0:
+            return 1.0
+
+        width = int(k)
+        total_steps = m + n
+        dp = np.zeros((m + 1, width), dtype=np.float64)
+        next_dp = np.zeros_like(dp)
+        dp[0, 0] = 1.0
+        up_values = np.arange(m + 1, dtype=np.float64)
+        exceeded = 0.0
+
+        for t in range(total_steps):
+            next_dp.fill(0.0)
+            remaining = float(total_steps - t)
+            up_lo = max(0, t - n)
+            up_hi = min(m, t)
+            active = min(width, t + 1)
+            rows = slice(up_lo, up_hi + 1)
+            mass = dp[rows, :active]
+            ups = up_values[rows]
+            downs = t - ups
+
+            p_down = (n - downs) / remaining
+            if active == width:
+                if active > 1:
+                    next_dp[rows, 1:active] += mass[:, :-1] * p_down[:, None]
+                exceeded += float(np.dot(mass[:, -1], p_down))
+            else:
+                next_dp[rows, 1:active + 1] += mass * p_down[:, None]
+
+            up_src_hi = min(up_hi, m - 1)
+            if up_lo <= up_src_hi:
+                count = up_src_hi - up_lo + 1
+                up_mass = mass[:count]
+                p_up = (m - ups[:count]) / remaining
+                destinations = slice(up_lo + 1, up_src_hi + 2)
+                next_dp[destinations, 0] += up_mass[:, 0] * p_up
+                if active >= 2:
+                    next_dp[destinations, 0] += up_mass[:, 1] * p_up
+                    if active > 2:
+                        next_dp[destinations, 1:active - 1] += (
+                            up_mass[:, 2:] * p_up[:, None]
+                        )
+
+            dp, next_dp = next_dp, dp
+
+        return min(1.0, max(0.0, exceeded))
+
+    # Both backends use the same exact regime. Above this threshold they use
+    # the same calibrated large-N approximation.
+    EXACT_THRESHOLD = 3000
 
     # Coefficients for `_large_n_tail_approx`, fit once against the Rust
     # backend's exact DP (`hgrw_exact_tail`) as ground truth -- see that
@@ -154,9 +189,9 @@ class ThreeSeq:
         ~1e13x. This is a dramatic improvement over the previous naive
         Gaussian-tail formula (wrong by 10-700+ orders of magnitude on real
         cases), but remains an empirically calibrated approximation, not an
-        exact formula or rigorously derived asymptotic expansion: treat
-        with more caution outside the validated range (q in [0.05, 0.5],
-        kappa in [0.05, 0.4], N in [500, 4000]). See
+        exact formula or rigorously derived asymptotic expansion. Inputs
+        outside the validated q/kappa range return None so `hgrw_tail` can
+        use the exact DP instead. See
         `large_n_tail_approx` in `src/threeseq.rs` for the Rust mirror of
         this same calibration.
         """
@@ -165,6 +200,8 @@ class ThreeSeq:
         min_mn = min(m, n)
         q = min_mn / total
         kappa = k / min_mn
+        if not (0.05 <= q <= 0.5 and 0.05 <= kappa <= 0.4):
+            return None
         kappa2 = kappa * kappa
         kappa3 = kappa2 * kappa
         kappa4 = kappa3 * kappa
@@ -180,6 +217,8 @@ class ThreeSeq:
             + c['kappa3_over_1mq'] * (kappa3 / one_minus_q)
             + c['q_kappa4'] * q * kappa4
         )
+        if not math.isfinite(rate) or rate <= 0.0:
+            return None
         return min(1.0, math.exp(-rate * total))
 
     @classmethod
@@ -190,9 +229,10 @@ class ThreeSeq:
         if m == 0 or n == 0:
             return 1.0
         if m + n > cls.EXACT_THRESHOLD:
-            return cls._large_n_tail_approx(m, n, k)
-        total = math.comb(m + n, m)
-        return 1.0 - (cls._hgrw_avoiding_count(m, n, k) / total)
+            approximate = cls._large_n_tail_approx(m, n, k)
+            if approximate is not None:
+                return approximate
+        return cls._hgrw_exact_tail(m, n, k)
 
     def scan_alignment(self, names, seqs):
         rust_results = backend.threeseq_scan(names, seqs)

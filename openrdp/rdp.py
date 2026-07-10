@@ -46,9 +46,8 @@ class RdpMethod:
         @param align:  Numpy array of sequences as lists
         @param win_size:  window length
         @param reference:  str, user-specified sequence to fix in triplets (NOT IMPLEMENTED)
-        @param min_id:  int, minimum sequence identity as a percentage (1-100)
-                        FIXME: why not float?
-        @param max_id:  int, maximum sequence identity as a percentage (1-100)
+        @param min_id:  minimum sequence identity as a percentage (1-100)
+        @param max_id:  maximum sequence identity as a percentage (1-100)
         @param settings:  dict, optionally initialize member variables
         @param ref_align:  unused
         @param verbose:  unused
@@ -88,8 +87,7 @@ class RdpMethod:
     def validate_options(self):
         """
         Check if the options from the config file are valid
-        If the options are invalid, the default value will be used instead
-        FIXME: I think this should return a True/False value
+        If the options are invalid, the default value will be used instead.
         """
         if self.reference == 'None':
             self.reference = None

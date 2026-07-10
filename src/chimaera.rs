@@ -53,10 +53,7 @@ fn filter_info_sites(seqs: [&[u8]; 3], info_sites: &[usize], strip_gaps: bool) -
     info_sites
         .iter()
         .copied()
-        .filter(|&site| {
-            site < seq_len
-                && seqs.iter().all(|seq| seq[site] != b'-')
-        })
+        .filter(|&site| site < seq_len && seqs.iter().all(|seq| seq[site] != b'-'))
         .collect()
 }
 
@@ -162,13 +159,16 @@ fn chimaera_execute_core(
     let seqs = [seq0, seq1, seq2];
     let filtered_info_sites = filter_info_sites(seqs, info_sites, strip_gaps);
     let combos = [(0usize, 1usize, 2usize), (1, 2, 0), (2, 1, 0)];
-    let dist =
-        ChiSquared::new(1.0).expect("ChiSquared(1.0) degrees of freedom is always valid");
+    let dist = ChiSquared::new(1.0).expect("ChiSquared(1.0) degrees of freedom is always valid");
     let mut results = vec![];
 
     for (rec_idx, p1_idx, p2_idx) in combos {
-        let (comp, comp_sites) =
-            chimaera_compress(seqs[rec_idx], seqs[p1_idx], seqs[p2_idx], &filtered_info_sites);
+        let (comp, comp_sites) = chimaera_compress(
+            seqs[rec_idx],
+            seqs[p1_idx],
+            seqs[p2_idx],
+            &filtered_info_sites,
+        );
         let window = normalized_window_size(win_size, comp.len());
         if window <= 1 || comp.len() <= window {
             continue;
@@ -303,7 +303,11 @@ fn chimaera_execute_core(
             .copied()
             .unwrap_or(0.0);
         let midpoint = left + (right - left) / 2;
-        let primary = if left_peak > right_peak { left } else { midpoint };
+        let primary = if left_peak > right_peak {
+            left
+        } else {
+            midpoint
+        };
         let second = if primary == left { midpoint } else { right };
         if second <= primary {
             continue;
@@ -397,11 +401,8 @@ pub fn chimaera_execute_all(
     let results: Vec<(String, Vec<String>, usize, usize, f64)> = idxs
         .into_par_iter()
         .flat_map_iter(|(i, j, k)| {
-            let (_, info_sites) = triplet_site_indices_serial(
-                &seqs_ref[i],
-                &seqs_ref[j],
-                &seqs_ref[k],
-            );
+            let (_, info_sites) =
+                triplet_site_indices_serial(&seqs_ref[i], &seqs_ref[j], &seqs_ref[k]);
             let trio = [i, j, k];
             chimaera_execute_core(
                 &seqs_ref[i],
@@ -465,14 +466,16 @@ mod tests {
         .unwrap();
 
         assert!(!results.is_empty());
-        assert!(results.iter().any(|(rec_idx, parents, start, end, pvalue)| {
-            *rec_idx == 0
-                && parents == &vec![1, 2]
-                && *start <= 8
-                && *end >= 8
-                && *pvalue >= 0.0
-                && *pvalue <= 1.0
-        }));
+        assert!(results
+            .iter()
+            .any(|(rec_idx, parents, start, end, pvalue)| {
+                *rec_idx == 0
+                    && parents == &vec![1, 2]
+                    && *start <= 8
+                    && *end >= 8
+                    && *pvalue >= 0.0
+                    && *pvalue <= 1.0
+            }));
     }
 
     #[test]

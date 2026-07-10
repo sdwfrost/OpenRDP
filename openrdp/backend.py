@@ -22,7 +22,10 @@ def _as_bytes(seq):
             # replaces a Python-level tolist()+join() loop. This dominates
             # for long alignments, where per-triplet _as_bytes conversion is
             # otherwise a large share of every backend call's wall time.
-            little = seq.dtype.byteorder in ("<", "=") and sys.byteorder == "little"
+            little = (
+                seq.dtype.byteorder == "<"
+                or (seq.dtype.byteorder == "=" and sys.byteorder == "little")
+            )
             codec = "utf-32-le" if little else "utf-32-be"
             return seq.tobytes().decode(codec).encode("ascii")
         if seq.dtype.kind in ("S", "U", "O"):
@@ -63,10 +66,10 @@ def maxchi_table(reg1_right, reg2_right, reg1_left, reg2_left):
             _as_bytes(reg1_right), _as_bytes(reg2_right),
             _as_bytes(reg1_left), _as_bytes(reg2_left),
         ))
-    reg1_left = np.array(reg1_left)
-    reg2_left = np.array(reg2_left)
-    reg1_right = np.array(reg1_right)
-    reg2_right = np.array(reg2_right)
+    reg1_left = np.asarray(list(reg1_left))
+    reg2_left = np.asarray(list(reg2_left))
+    reg1_right = np.asarray(list(reg1_right))
+    reg2_right = np.asarray(list(reg2_right))
     left_matches = np.sum(reg1_left == reg2_left)
     left_mismatches = len(reg1_left) - left_matches
     right_matches = np.sum(reg1_right == reg2_right)
@@ -446,7 +449,8 @@ def bootscan_execute_all(names, sequences, dists_by_window, num_replicates, win_
 
 
 def geneconv_scan(names, seqs, gscale, ignore_indels, min_length, min_poly, min_score,
-                   max_overlap, permutations, seed, find_outer_sequence=True, find_outer_pair=False):
+                   max_overlap, permutations, seed, find_outer_sequence=True, find_outer_pair=False,
+                   max_pvalue=1.0):
     if not HAS_RUST:
         return None
     raw_results = _rust.geneconv_scan(
@@ -462,6 +466,7 @@ def geneconv_scan(names, seqs, gscale, ignore_indels, min_length, min_poly, min_
         int(seed),
         bool(find_outer_sequence),
         bool(find_outer_pair),
+        float(max_pvalue),
     )
     return [
         (rec, parents, (start, end), pvalue)

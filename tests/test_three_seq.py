@@ -36,12 +36,25 @@ class Test3Seq(unittest.TestCase):
         self.assertEqual((8, 5, 16), (k, start, end))
         self.assertAlmostEqual(0.0055, self.long_test.hgrw_tail(11, 10, k), places=3)
 
+    def test_numpy_exact_tail_matches_known_table_value(self):
+        self.assertAlmostEqual(
+            2.492539810832624e-11,
+            self.long_test._hgrw_exact_tail(32, 84, 71),
+            places=20,
+        )
+
+    def test_large_n_out_of_domain_uses_exact_tail(self):
+        self.assertIsNone(self.long_test._large_n_tail_approx(1500, 1501, 1501))
+        exact = self.long_test._hgrw_exact_tail(100, 2901, 100)
+        self.assertAlmostEqual(exact, self.long_test.hgrw_tail(100, 2901, 100))
+        self.assertGreater(exact, 0.99)
+
     def test_crf_07_recombinant_matches_real_3seq(self):
         """
         Black-box regression test: real 3seq.macOS reports the '07_BC'
         recombinant with parents (C, B) and a narrow breakpoint window
         (~1989-2636), for informative-site counts m=811, n=343, k=37
-        (m+n=1154). Before this session's fixes, our clean-room
+        (m+n=1154). Before the exact large-N fallback, our clean-room
         implementation picked the WRONG parent order (B, C) with a vastly
         wider, spurious breakpoint span, because (a) informative_walk
         over-counted ambiguous/gap sites, (b) scan_alignment doubled the
@@ -52,11 +65,12 @@ class Test3Seq(unittest.TestCase):
         (execute()'s final merge_breakpoints step alphabetizes the parent
         tuple, so we check raw_results here instead.)
         """
-        if not backend.HAS_RUST:
-            self.skipTest("Rust backend is not built (Python fallback only "
-                           "raises EXACT_THRESHOLD to 250, not high enough "
-                           "to exactly resolve this m+n=1154 triplet)")
-        self.crf_test.execute()
+        original = backend.HAS_RUST
+        try:
+            backend.HAS_RUST = False
+            self.crf_test.execute()
+        finally:
+            backend.HAS_RUST = original
         rec_name, parents, start, end, _corrected = self.crf_test.raw_results[0]
         self.assertEqual('07_BC', rec_name)
         self.assertEqual(('C', 'B'), parents)
@@ -70,11 +84,7 @@ class Test3Seq(unittest.TestCase):
     def test_scan_alignment_rust_matches_python_fallback(self):
         """
         The Rust extension's `threeseq_scan` and openrdp/threeseq.py's pure-
-        Python `scan_alignment` fallback must agree, for a small alignment
-        (informative-site counts well within both implementations' exact-DP
-        thresholds, avoiding the large-sample approximation branches that
-        intentionally differ in range between the two backends -- see
-        EXACT_THRESHOLD in src/threeseq.rs vs. openrdp/threeseq.py).
+        Python `scan_alignment` fallback must agree for a small alignment.
         P-values are compared with a tolerance rather than bit-for-bit,
         since Rust computes the exact tail probability via an iterative
         floating-point hypergeometric-transition DP while Python computes

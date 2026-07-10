@@ -89,10 +89,7 @@ mod tests {
     #[test]
     fn matches_python_random_random() {
         let mut rng = PyRandom::new(12345);
-        assert_eq!(
-            rng.random(),
-            0.416619872545341163316834354191087186336517333984375
-        );
+        assert_eq!(rng.random(), 0.416_619_872_545_341_16);
     }
 
     #[test]

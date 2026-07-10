@@ -2,6 +2,12 @@
 //! Rust kernels live in their own module; this file only wires them into the
 //! `_rust` Python module.
 
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::useless_conversion
+)]
+
 use pyo3::prelude::*;
 
 mod bootscan;

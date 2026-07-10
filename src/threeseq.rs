@@ -4,10 +4,8 @@
 //! Dunn-Sidak correction) so the Rust and Python paths produce identical
 //! results; see `tests/test_three_seq.py`'s Rust/Python parity test.
 //!
-//! Background on the fixes this mirrors (all found via black-box comparison
-//! against the real `3seq.macOS` binary, never its source): see
-//! `openrdp/threeseq.py`'s module-level docstrings and `TODO.md`'s "Black-box
-//! validation findings" section under Feature 3.
+//! The implementation was independently validated against published 3Seq
+//! behavior and the regression cases in `tests/test_three_seq.py`.
 
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -18,9 +16,8 @@ use crate::common::is_acgt;
 /// probability DP instead of the empirically-calibrated large-sample
 /// approximation (see `large_n_tail_approx`).
 ///
-/// Raised well beyond `ThreeSeq.EXACT_THRESHOLD` (250, in the Python
-/// fallback) because this Rust port uses a numerically-stable, iterative
-/// (non-recursive) formulation with no big-integer or Python-call overhead.
+/// Both the Rust implementation and the NumPy-vectorized Python fallback use
+/// the same numerically stable drop-state probability DP through this limit.
 /// Benchmarked on this machine (release build): m=811,n=343 (the real
 /// CRF_07_test.fasta 07_BC/B/C triplet) takes ~190ms; m=n=1500 takes ~2.7s;
 /// m=n=2000 takes ~6.1s; m=n=3000 takes ~21s (or ~2.9-4.3s for the more
@@ -46,7 +43,11 @@ pub const EXACT_THRESHOLD: usize = 3000;
 /// unambiguous A/C/G/T base are considered (gap/ambiguity characters are
 /// excluded); see `openrdp/threeseq.py::informative_walk` for the black-box
 /// verification that established this.
-pub fn informative_walk(candidate: &[u8], parent_p: &[u8], parent_q: &[u8]) -> (Vec<i8>, Vec<usize>) {
+pub fn informative_walk(
+    candidate: &[u8],
+    parent_p: &[u8],
+    parent_q: &[u8],
+) -> (Vec<i8>, Vec<usize>) {
     let len = candidate.len().min(parent_p.len()).min(parent_q.len());
     let mut steps = Vec::new();
     let mut positions = Vec::new();
@@ -161,7 +162,7 @@ fn hgrw_exact_tail(m: usize, n: usize, k: i64) -> f64 {
     // (allocate+zero fresh pages, then munmap), which is far more expensive
     // than reusing already-resident memory and zeroing it with `.fill()`.
     let mut next = vec![0.0f64; (m + 1) * width];
-    dp[0 * width + 0] = 1.0;
+    dp[0] = 1.0;
     // Accumulates the probability mass of paths at the exact step where they
     // FIRST exceed the drawdown threshold k. Summing these directly (rather
     // than computing 1 - surviving_mass at the end) avoids catastrophic
@@ -286,16 +287,18 @@ fn hgrw_exact_tail(m: usize, n: usize, k: i64) -> f64 {
 /// an exact formula or a rigorously derived asymptotic expansion**: it
 /// should be trusted to the accuracy documented above (validated for
 /// `q` in `[0.05, 0.5]`, `kappa` in `[0.05, 0.4]`, `N` in `[500, 4000]`),
-/// and treated with more caution outside that range. We deliberately did
-/// not attempt to derive/implement 3seq's actual Hogan-Siegmund formula
-/// from first principles (see `TODO.md` for why); this calibrated-against-
-/// exact-ground-truth approach was chosen instead as a safer way to
-/// substantially narrow (not fully close) the remaining large-N gap.
-fn large_n_tail_approx(m: usize, n: usize, k: i64) -> f64 {
+/// Inputs outside the validated q/kappa range return `None`, causing
+/// `hgrw_tail` to use the exact DP rather than extrapolate an unsafe
+/// polynomial. This calibration narrows, but does not fully close, the
+/// remaining large-N approximation gap.
+fn large_n_tail_approx(m: usize, n: usize, k: i64) -> Option<f64> {
     let total = (m + n) as f64;
     let min_mn = m.min(n) as f64;
     let q = min_mn / total;
     let kappa = (k as f64) / min_mn;
+    if !(0.05..=0.5).contains(&q) || !(0.05..=0.4).contains(&kappa) {
+        return None;
+    }
     let kappa2 = kappa * kappa;
     let kappa3 = kappa2 * kappa;
     let kappa4 = kappa3 * kappa;
@@ -309,13 +312,16 @@ fn large_n_tail_approx(m: usize, n: usize, k: i64) -> f64 {
         + -5.627286044628789 * (kappa2 / one_minus_q)
         + 26.294642930178185 * (kappa3 / one_minus_q)
         + -47.424392757567446 * q * kappa4;
-    (1.0f64).min((-rate * total).exp())
+    if !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    Some((1.0f64).min((-rate * total).exp()))
 }
 
 /// Tail probability for the hypergeometric-random-walk statistic, dispatching
-/// to the exact DP for `m+n <= EXACT_THRESHOLD` and the empirically
-/// calibrated `large_n_tail_approx` beyond that (see that function's
-/// docstring for the calibration methodology and validated accuracy).
+/// to the exact DP for `m+n <= EXACT_THRESHOLD`. Larger cases use the
+/// calibrated approximation only inside its validated q/kappa domain and
+/// otherwise fall back to the exact DP.
 ///
 /// For the real `07_BC`/`B`/`C` triplet in `CRF_07_test.fasta` (m=811,
 /// n=343, k=37, m+n=1154), this now goes through the exact DP (since
@@ -336,17 +342,17 @@ pub fn hgrw_tail(m: usize, n: usize, k: i64) -> f64 {
         return 1.0;
     }
     if m + n > EXACT_THRESHOLD {
-        return large_n_tail_approx(m, n, k);
+        if let Some(approximate) = large_n_tail_approx(m, n, k) {
+            return approximate;
+        }
     }
     hgrw_exact_tail(m, n, k)
 }
 
 /// Exposes the exact hypergeometric-walk tail-probability DP directly to
 /// Python, bypassing the `EXACT_THRESHOLD` dispatch in `hgrw_tail`. Used to
-/// generate verified ground-truth data points for calibrating/validating a
-/// large-N tail approximation beyond `EXACT_THRESHOLD` (see
-/// `scripts/calibrate_hgrw_tail.py` and `TODO.md`); also useful standalone
-/// for testing/debugging without needing to go through a full triplet scan.
+/// generate verified ground-truth data points for calibrating/validating the
+/// large-N approximation; also useful for focused tests and diagnostics.
 #[pyfunction]
 pub fn threeseq_hgrw_exact_tail(m: usize, n: usize, k: i64) -> PyResult<f64> {
     Ok(hgrw_exact_tail(m, n, k))
@@ -467,7 +473,15 @@ pub fn threeseq_scan(
         .into_iter()
         .flatten()
         .filter(|call| call.corrected < 1.0)
-        .map(|call| (call.rec_name, call.parents, call.start, call.end, call.corrected))
+        .map(|call| {
+            (
+                call.rec_name,
+                call.parents,
+                call.start,
+                call.end,
+                call.corrected,
+            )
+        })
         .collect();
 
     results.sort_by(|a, b| {
@@ -499,7 +513,7 @@ mod tests {
         let total_steps = m + n;
         let width = m + 1;
         let mut dp = vec![0.0f64; (m + 1) * width];
-        dp[0 * width + 0] = 1.0;
+        dp[0] = 1.0;
         let mut exceeded = 0.0f64;
         for t in 0..total_steps {
             let mut next = vec![0.0f64; (m + 1) * width];
@@ -644,7 +658,10 @@ mod tests {
         // exact tail probability to an asymptotic approximation of it.
         let p = hgrw_exact_tail(811, 343, 37);
         assert!(p > 0.0 && p < 1e-10, "got {p:e}");
-        assert!(p > 1e-15, "value should not have underflowed to noise: got {p:e}");
+        assert!(
+            p > 1e-15,
+            "value should not have underflowed to noise: got {p:e}"
+        );
     }
 
     #[test]
@@ -659,7 +676,10 @@ mod tests {
         // positive probability). Fixed by accumulating the "first
         // exceedance" probability mass directly instead of subtracting.
         let p = hgrw_exact_tail(2000, 500, 60);
-        assert!(p > 0.0, "got {p:e}, expected a strictly positive probability");
+        assert!(
+            p > 0.0,
+            "got {p:e}, expected a strictly positive probability"
+        );
     }
 
     #[test]
@@ -691,7 +711,7 @@ mod tests {
             (2700, 300, 60, -131.1229),
         ];
         for &(m, n, k, expected_logp) in cases {
-            let approx = large_n_tail_approx(m, n, k);
+            let approx = large_n_tail_approx(m, n, k).expect("case lies in the calibrated domain");
             let logp_approx = approx.ln();
             let err = (logp_approx - expected_logp).abs();
             assert!(
@@ -710,7 +730,7 @@ mod tests {
         // this case, but used here to sanity check the large-N formula in
         // isolation). The calibrated approximation should land far closer.
         let exact = hgrw_exact_tail(811, 343, 37);
-        let approx = large_n_tail_approx(811, 343, 37);
+        let approx = large_n_tail_approx(811, 343, 37).expect("case lies in the calibrated domain");
         let old_naive = {
             let scale = (1.0f64).max((811 * 343) as f64 / (811 + 343) as f64);
             (1.0f64).min((-(37.0f64) * 37.0 / (2.0 * scale)).exp())
@@ -723,5 +743,14 @@ mod tests {
              than the old naive Gaussian (log err {err_naive:.1}): exact={exact:e}, \
              approx={approx:e}, old_naive={old_naive:e}"
         );
+    }
+
+    #[test]
+    fn large_n_out_of_domain_uses_exact_tail() {
+        assert!(large_n_tail_approx(1500, 1501, 1501).is_none());
+        let exact = hgrw_exact_tail(100, 2901, 100);
+        let dispatched = hgrw_tail(100, 2901, 100);
+        assert!((dispatched - exact).abs() < 1e-15);
+        assert!(dispatched > 0.99);
     }
 }

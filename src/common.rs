@@ -217,8 +217,8 @@ pub fn identify_recombinant_idx(
     let seq_len = seqs.iter().map(|seq| seq.len()).min().unwrap_or(0);
     let left = left.min(seq_len);
     let right = right.min(seq_len);
-    let mut upstream = vec![vec![], vec![], vec![]];
-    let mut downstream = vec![vec![], vec![], vec![]];
+    let mut upstream = [vec![], vec![], vec![]];
+    let mut downstream = [vec![], vec![], vec![]];
     for i in 0..3 {
         for j in 0..3 {
             if i != j {
@@ -235,7 +235,7 @@ pub fn identify_recombinant_idx(
     // instead of their own real correlation -- silently discarding valid signal whenever
     // any index was degenerate. This mirrors the identical bug already fixed in
     // `identify_recombinant` (openrdp/common.py).
-    let mut r_coeff = vec![f64::NAN; 3];
+    let mut r_coeff = [f64::NAN; 3];
     for i in 0..3 {
         if all_equal(&upstream[i]) || all_equal(&downstream[i]) {
             continue;
@@ -452,7 +452,9 @@ pub fn upgma_hamming_matrix(sequences: Vec<Vec<u8>>) -> PyResult<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{chi2_contingency, gaussian_filter_reflect, identify_recombinant_idx, upgma_hamming_matrix};
+    use super::{
+        chi2_contingency, gaussian_filter_reflect, identify_recombinant_idx, upgma_hamming_matrix,
+    };
 
     #[test]
     fn identify_recombinant_computes_each_index_independently() {
@@ -535,16 +537,18 @@ mod tests {
         // situation MaxChi/Chimaera hit constantly, since their compressed bitstrings are
         // often only slightly longer than the smoothing kernel's own radius.
         //
-        // Expected values are `scipy.ndimage.gaussian_filter1d([0.,0.,0.,4.,0.], 1.5)`,
-        // confirmed independently against a hand-derived "half-sample symmetric" index
-        // formula in Python before porting (see the session's investigation notes).
+        // Expected values are
+        // `scipy.ndimage.gaussian_filter1d([0.,0.,0.,4.,0.], 1.5)`.
         let values = [0.0, 0.0, 0.0, 4.0, 0.0];
         let smoothed = gaussian_filter_reflect(&values, 1.5);
-        let expected = [
-            0.17472389, 0.44559027, 0.88261661, 1.20783442, 1.28923481,
-        ];
+        let expected = [0.17472389, 0.44559027, 0.88261661, 1.20783442, 1.28923481];
         for (got, want) in smoothed.iter().zip(expected.iter()) {
-            assert!((got - want).abs() < 1e-6, "got {:?} want {:?}", smoothed, expected);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "got {:?} want {:?}",
+                smoothed,
+                expected
+            );
         }
     }
 
@@ -564,7 +568,12 @@ mod tests {
         let smoothed = gaussian_filter_reflect(&three, 1.5);
         let expected = [1.70878885, 2.0, 2.29121115];
         for (got, want) in smoothed.iter().zip(expected.iter()) {
-            assert!((got - want).abs() < 1e-6, "got {:?} want {:?}", smoothed, expected);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "got {:?} want {:?}",
+                smoothed,
+                expected
+            );
         }
     }
 
@@ -591,7 +600,13 @@ mod tests {
                     .filter(|(a, b)| a != b)
                     .count() as f64;
                 assert_eq!(matrix[y * n + x], expected, "mismatch at ({}, {})", y, x);
-                assert_eq!(matrix[y * n + x], matrix[x * n + y], "not symmetric at ({}, {})", y, x);
+                assert_eq!(
+                    matrix[y * n + x],
+                    matrix[x * n + y],
+                    "not symmetric at ({}, {})",
+                    y,
+                    x
+                );
             }
         }
     }

@@ -185,7 +185,7 @@ fn solve_lambda(p_match: f64, penalty: f64) -> Option<f64> {
 /// is `true` for a "match" (agreement for inner fragments; a unique base for
 /// outer-sequence fragments) and `false` otherwise.
 fn scored_fragments(
-    matches: &[bool],
+    matches: impl IntoIterator<Item = bool>,
     sites: &[usize],
     penalty: f64,
     min_score: f64,
@@ -199,8 +199,8 @@ fn scored_fragments(
     let mut fragments = vec![];
     let mut best_score = 0.0f64;
     let mut start_idx = 0usize;
-    for idx in 0..n {
-        let score = if matches[idx] { 1.0 } else { -penalty };
+    for (idx, is_match) in matches.into_iter().take(n).enumerate() {
+        let score = if is_match { 1.0 } else { -penalty };
         if best_score <= 0.0 {
             best_score = score;
             start_idx = idx;
@@ -230,7 +230,7 @@ fn scored_fragments(
 /// match/mismatch pattern, computed without allocating the full fragment
 /// list. Shared by both inner and outer-sequence best-score computation.
 fn best_scored_fragment(
-    matches: &[bool],
+    matches: impl IntoIterator<Item = bool>,
     sites: &[usize],
     penalty: f64,
     min_score: f64,
@@ -244,8 +244,8 @@ fn best_scored_fragment(
     let mut best_score = 0.0f64;
     let mut start_idx = 0usize;
     let mut max_qualifying = 0.0f64;
-    for idx in 0..n {
-        let score = if matches[idx] { 1.0 } else { -penalty };
+    for (idx, is_match) in matches.into_iter().take(n).enumerate() {
+        let score = if is_match { 1.0 } else { -penalty };
         if best_score <= 0.0 {
             best_score = score;
             start_idx = idx;
@@ -279,25 +279,14 @@ fn pair_fragments(
     min_poly: usize,
     min_length: usize,
 ) -> Vec<(f64, usize, usize)> {
-    let matches: Vec<bool> = a.iter().zip(b).map(|(&x, &y)| x == y).collect();
-    scored_fragments(&matches, sites, penalty, min_score, min_poly, min_length)
-}
-
-/// The single highest qualifying fragment score for one pair, computed
-/// without allocating the full fragment list (equivalent to
-/// `pair_fragments(..)[0].0` after its descending sort, since that is
-/// exactly the maximum qualifying score).
-fn pair_best_score(
-    a: &[u8],
-    b: &[u8],
-    sites: &[usize],
-    penalty: f64,
-    min_score: f64,
-    min_poly: usize,
-    min_length: usize,
-) -> f64 {
-    let matches: Vec<bool> = a.iter().zip(b).map(|(&x, &y)| x == y).collect();
-    best_scored_fragment(&matches, sites, penalty, min_score, min_poly, min_length)
+    scored_fragments(
+        a.iter().zip(b).map(|(&x, &y)| x == y),
+        sites,
+        penalty,
+        min_score,
+        min_poly,
+        min_length,
+    )
 }
 
 /// For sequence `seq_idx`, returns a per-site boolean marking whether that
@@ -324,8 +313,6 @@ fn seq_uniqueness(site_chars: &[Vec<u8>], seq_idx: usize) -> Vec<bool> {
     }
     unique
 }
-
-
 
 /// Per-pair statistics needed for both the fragment scan and the
 /// Karlin-Altschul normalization: the (permutation-invariant) mismatch
@@ -362,12 +349,11 @@ fn compute_pair_stats(site_chars: &[Vec<u8>], gscale: f64) -> Vec<Vec<Option<Pai
 /// rather than the number of sites at which a specific pair of sequences
 /// differ. Like the pairwise statistics, this is invariant under
 /// whole-column permutation.
-fn compute_outer_seq_stats(site_chars: &[Vec<u8>], gscale: f64) -> Vec<PairStats> {
-    let n = site_chars.len();
-    let num_sites = if n > 0 { site_chars[0].len() } else { 0 };
-    (0..n)
-        .map(|k| {
-            let unique = seq_uniqueness(site_chars, k);
+fn compute_outer_seq_stats(unique_by_seq: &[Vec<bool>], gscale: f64) -> Vec<PairStats> {
+    let num_sites = unique_by_seq.first().map_or(0, Vec::len);
+    unique_by_seq
+        .iter()
+        .map(|unique| {
             let diffs = unique.iter().filter(|&&u| !u).count();
             let penalty = mismatch_penalty(num_sites, diffs, gscale);
             let p_match = if num_sites > 0 {
@@ -418,8 +404,14 @@ fn outer_pair_fragments(
     min_poly: usize,
     min_length: usize,
 ) -> Vec<(f64, usize, usize)> {
-    let matches: Vec<bool> = a.iter().zip(b).map(|(&x, &y)| x != y).collect();
-    scored_fragments(&matches, sites, penalty, min_score, min_poly, min_length)
+    scored_fragments(
+        a.iter().zip(b).map(|(&x, &y)| x != y),
+        sites,
+        penalty,
+        min_score,
+        min_poly,
+        min_length,
+    )
 }
 
 /// Per-pair raw best-fragment score for every pair, in the fixed order
@@ -439,9 +431,11 @@ fn per_pair_best_scores(
             let penalty = pair_stats[i][j]
                 .expect("pair_stats populated for every i<j")
                 .penalty;
-            scores.push(pair_best_score(
-                &site_chars[i],
-                &site_chars[j],
+            scores.push(best_scored_fragment(
+                site_chars[i]
+                    .iter()
+                    .zip(&site_chars[j])
+                    .map(|(&x, &y)| x == y),
                 sites,
                 penalty,
                 min_score,
@@ -456,18 +450,18 @@ fn per_pair_best_scores(
 /// Per-sequence raw best outer-sequence-fragment score for every sequence,
 /// in sequence-index order.
 fn per_seq_best_outer_scores(
-    site_chars: &[Vec<u8>],
+    unique_by_seq: &[Vec<bool>],
+    order: &[usize],
     sites: &[usize],
     outer_stats: &[PairStats],
     min_score: f64,
     min_poly: usize,
     min_length: usize,
 ) -> Vec<f64> {
-    (0..site_chars.len())
+    (0..unique_by_seq.len())
         .map(|k| {
-            let unique = seq_uniqueness(site_chars, k);
             best_scored_fragment(
-                &unique,
+                order.iter().map(|&idx| unique_by_seq[k][idx]),
                 sites,
                 outer_stats[k].penalty,
                 min_score,
@@ -496,11 +490,10 @@ fn per_pair_best_outer_pair_scores(
                 .expect("outer_pair_stats populated for every i<j")
                 .penalty;
             scores.push(best_scored_fragment(
-                &site_chars[i]
+                site_chars[i]
                     .iter()
                     .zip(&site_chars[j])
-                    .map(|(&x, &y)| x != y)
-                    .collect::<Vec<bool>>(),
+                    .map(|(&x, &y)| x != y),
                 sites,
                 penalty,
                 min_score,
@@ -526,40 +519,31 @@ enum FragmentIdentity {
 
 struct Fragment {
     score: f64,
-    rec: String,
-    parents: Vec<String>,
     start: usize,
     end: usize,
-    pair_idx: usize,
+    rec_idx: usize,
     identity: FragmentIdentity,
 }
 
-/// Greedily keeps fragments (assumed already sorted by descending
-/// significance) for output, matching GENECONV's documented overlap
-/// limit: "given a high-scoring fragment, there are at most `max_overlap`-1
-/// further maximal fragments that overlap that fragment. The default is
-/// `max_overlap`=1, which means that fragments that are listed in the
-/// output do not overlap"
-/// (<https://www.math.wustl.edu/~sawyer/geneconv/gconvdoc.html>). Overlap is
-/// only considered between fragments from the *same* sequence pair, since
-/// fragments from different pairs describe different comparisons.
+/// Apply GENECONV's overlap limit to one identity's score-sorted fragments.
 ///
-/// A flat "keep the top `max_overlap * n` fragments by score" truncation
-/// (an earlier version of this function) is not equivalent: on a
-/// hand-checked synthetic alignment, it kept several highly-overlapping,
-/// nearly-identical windows of the *same* underlying region rather than the
-/// several *distinct* regions the real `geneconv.macOS` binary reported
-/// (black-box verified; only the ceiling-rounded penalty plus this
-/// overlap-pruning together reproduced the exact same set of fragment
-/// start/end/score triples that the real binary reported).
-fn select_non_overlapping(fragments: Vec<Fragment>, max_overlap: usize) -> Vec<Fragment> {
-    let mut kept: Vec<Fragment> = Vec::new();
+/// Overlap is defined only within a pair/sequence identity, so pruning each
+/// identity before combining all results is equivalent to pruning a global
+/// score-sorted list while checking identity keys. Doing it here avoids
+/// materializing and globally scanning millions of candidates that will
+/// ultimately be rejected.
+fn select_non_overlapping(
+    fragments: Vec<(f64, usize, usize)>,
+    max_overlap: usize,
+) -> Vec<(f64, usize, usize)> {
+    let mut kept = Vec::new();
+    let overlap_limit = max_overlap.max(1);
     for frag in fragments {
         let overlap_count = kept
             .iter()
-            .filter(|k| k.pair_idx == frag.pair_idx && k.start <= frag.end && frag.start <= k.end)
+            .filter(|&&(_, start, end)| start <= frag.2 && frag.1 <= end)
             .count();
-        if overlap_count < max_overlap.max(1) {
+        if overlap_count < overlap_limit {
             kept.push(frag);
         }
     }
@@ -589,6 +573,7 @@ pub fn geneconv_scan(
     seed: u64,
     find_outer_sequence: bool,
     find_outer_pair: bool,
+    max_pvalue: f64,
 ) -> PyResult<Vec<(String, Vec<String>, usize, usize, String)>> {
     Ok(geneconv_scan_impl(
         names,
@@ -603,6 +588,7 @@ pub fn geneconv_scan(
         seed,
         find_outer_sequence,
         find_outer_pair,
+        max_pvalue,
     ))
 }
 
@@ -624,6 +610,7 @@ fn geneconv_scan_impl(
     seed: u64,
     find_outer_sequence: bool,
     find_outer_pair: bool,
+    max_pvalue: f64,
 ) -> Vec<(String, Vec<String>, usize, usize, String)> {
     let n = names.len();
     let sites = polymorphic_sites(&seqs, ignore_indels);
@@ -644,28 +631,27 @@ fn geneconv_scan_impl(
         .par_iter()
         .enumerate()
         .flat_map(|(pair_idx, &(i, j))| {
-            let rec_name = names[i].clone();
-            let parent_name = names[j].clone();
             let penalty = pair_stats[i][j]
                 .expect("pair_stats populated for every i<j")
                 .penalty;
-            pair_fragments(
-                &site_chars[i],
-                &site_chars[j],
-                &sites,
-                penalty,
-                min_score,
-                min_poly,
-                min_length,
+            select_non_overlapping(
+                pair_fragments(
+                    &site_chars[i],
+                    &site_chars[j],
+                    &sites,
+                    penalty,
+                    min_score,
+                    min_poly,
+                    min_length,
+                ),
+                max_overlap,
             )
             .into_par_iter()
             .map(move |(score, start, end)| Fragment {
                 score,
-                rec: rec_name.clone(),
-                parents: vec![parent_name.clone(), "-".to_string()],
                 start,
                 end,
-                pair_idx,
+                rec_idx: i,
                 identity: FragmentIdentity::Pair(pair_idx),
             })
         })
@@ -676,29 +662,36 @@ fn geneconv_scan_impl(
     // looks for significant inner and outer sequence fragments"). Reported
     // using the same `parents = ["-", "-"]` sentinel already used for "not
     // a real pair" in openrdp/geneconv.py's `parse_output`.
-    let outer_stats: Vec<PairStats> = if find_outer_sequence {
-        compute_outer_seq_stats(&site_chars, gscale)
+    let outer_matches: Vec<Vec<bool>> = if find_outer_sequence {
+        (0..n).map(|k| seq_uniqueness(&site_chars, k)).collect()
     } else {
         vec![]
     };
+    let outer_stats: Vec<PairStats> = compute_outer_seq_stats(&outer_matches, gscale);
     if find_outer_sequence {
         let outer_fragments: Vec<Fragment> = (0..n)
             .into_par_iter()
             .flat_map(|k| {
-                let seq_name = names[k].clone();
                 let penalty = outer_stats[k].penalty;
-                let unique = seq_uniqueness(&site_chars, k);
-                scored_fragments(&unique, &sites, penalty, min_score, min_poly, min_length)
-                    .into_par_iter()
-                    .map(move |(score, start, end)| Fragment {
-                        score,
-                        rec: seq_name.clone(),
-                        parents: vec!["-".to_string(), "-".to_string()],
-                        start,
-                        end,
-                        pair_idx: num_pairs + k,
-                        identity: FragmentIdentity::OuterSeq(k),
-                    })
+                select_non_overlapping(
+                    scored_fragments(
+                        outer_matches[k].iter().copied(),
+                        &sites,
+                        penalty,
+                        min_score,
+                        min_poly,
+                        min_length,
+                    ),
+                    max_overlap,
+                )
+                .into_par_iter()
+                .map(move |(score, start, end)| Fragment {
+                    score,
+                    start,
+                    end,
+                    rec_idx: k,
+                    identity: FragmentIdentity::OuterSeq(k),
+                })
             })
             .collect();
         fragments.extend(outer_fragments);
@@ -717,34 +710,31 @@ fn geneconv_scan_impl(
         vec![]
     };
     if find_outer_pair {
-        let outer_seq_span = if find_outer_sequence { n } else { 0 };
         let outer_pair_fragments_all: Vec<Fragment> = pairs
             .par_iter()
             .enumerate()
             .flat_map(|(pair_idx, &(i, j))| {
-                let rec_name = names[i].clone();
-                let parent_name = names[j].clone();
                 let penalty = outer_pair_stats[i][j]
                     .expect("outer_pair_stats populated for every i<j")
                     .penalty;
-                let identity_idx = num_pairs + outer_seq_span + pair_idx;
-                outer_pair_fragments(
-                    &site_chars[i],
-                    &site_chars[j],
-                    &sites,
-                    penalty,
-                    min_score,
-                    min_poly,
-                    min_length,
+                select_non_overlapping(
+                    outer_pair_fragments(
+                        &site_chars[i],
+                        &site_chars[j],
+                        &sites,
+                        penalty,
+                        min_score,
+                        min_poly,
+                        min_length,
+                    ),
+                    max_overlap,
                 )
                 .into_par_iter()
                 .map(move |(score, start, end)| Fragment {
                     score,
-                    rec: rec_name.clone(),
-                    parents: vec![parent_name.clone(), parent_name.clone()],
                     start,
                     end,
-                    pair_idx: identity_idx,
+                    rec_idx: i,
                     identity: FragmentIdentity::OuterPair(pair_idx),
                 })
             })
@@ -758,20 +748,94 @@ fn geneconv_scan_impl(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(lhs.start.cmp(&rhs.start))
             .then(lhs.end.cmp(&rhs.end))
-            .then(lhs.rec.cmp(&rhs.rec))
+            .then(names[lhs.rec_idx].cmp(&names[rhs.rec_idx]))
     });
-    let fragments = select_non_overlapping(fragments, max_overlap);
 
     if fragments.is_empty() {
         return vec![];
     }
 
-    // The permutation loop must run sequentially: it advances a single
-    // CPython-`random`-compatible generator exactly like the Python
-    // fallback's `rng = random.Random(seed); for _ in range(permutations):
-    // rng.shuffle(cols)`, so that both paths are byte-for-byte comparable.
+    // Generating each permutation's column order must stay strictly
+    // sequential: it advances a single CPython-`random`-compatible
+    // generator exactly like the Python fallback's `rng =
+    // random.Random(seed); for _ in range(permutations): rng.shuffle(cols)`,
+    // so that both paths are byte-for-byte comparable. This part is cheap
+    // (one shuffle over `num_sites` elements per permutation), so doing it
+    // serially costs little.
     let mut rng = PyRandom::new(seed);
     let num_sites = sites.len();
+    let all_orders: Vec<Vec<usize>> = (0..permutations)
+        .map(|_| {
+            let mut order: Vec<usize> = (0..num_sites).collect();
+            rng.shuffle(&mut order);
+            order
+        })
+        .collect();
+
+    // Scoring each already-generated permutation is what dominates runtime
+    // at real-world scale (O(permutations * num_pairs * num_sites), with no
+    // further RNG dependency once each permutation's order is fixed), so
+    // it's safe -- and, unlike order generation, worthwhile -- to
+    // parallelize across permutations with Rayon. The aggregation below
+    // (mean / threshold-count) only depends on the *set* of per-permutation
+    // scores for each pair/sequence, never their order, so collecting
+    // Rayon's results is safe regardless of which thread finishes first;
+    // `par_iter().map(..).collect()` over a `Vec` also happens to preserve
+    // the original (sequential-RNG) order, so `per_permutation[k]`
+    // corresponds exactly to the k-th shuffle call above.
+    struct PermutationScores {
+        pair: Vec<f64>,
+        seq: Vec<f64>,
+        outer_pair: Vec<f64>,
+    }
+    let per_permutation: Vec<PermutationScores> = all_orders
+        .par_iter()
+        .map(|order| {
+            let permuted: Vec<Vec<u8>> = site_chars
+                .iter()
+                .map(|row| order.iter().map(|&idx| row[idx]).collect())
+                .collect();
+            let pair = per_pair_best_scores(
+                &permuted,
+                &sites,
+                &pair_stats,
+                min_score,
+                min_poly,
+                min_length,
+            );
+            let seq = if find_outer_sequence {
+                per_seq_best_outer_scores(
+                    &outer_matches,
+                    order,
+                    &sites,
+                    &outer_stats,
+                    min_score,
+                    min_poly,
+                    min_length,
+                )
+            } else {
+                vec![]
+            };
+            let outer_pair = if find_outer_pair {
+                per_pair_best_outer_pair_scores(
+                    &permuted,
+                    &sites,
+                    &outer_pair_stats,
+                    min_score,
+                    min_poly,
+                    min_length,
+                )
+            } else {
+                vec![]
+            };
+            PermutationScores {
+                pair,
+                seq,
+                outer_pair,
+            }
+        })
+        .collect();
+
     // raw_maxima_by_pair[p] collects that pair's own best-fragment-score
     // null sample across all permutations, keeping each pair's Gumbel fit
     // (below) based only on its own scores. Mixing different pairs' scores
@@ -799,47 +863,17 @@ fn geneconv_scan_impl(
     } else {
         vec![]
     };
-    for _ in 0..permutations {
-        let mut order: Vec<usize> = (0..num_sites).collect();
-        rng.shuffle(&mut order);
-        let permuted: Vec<Vec<u8>> = site_chars
-            .iter()
-            .map(|row| order.iter().map(|&c| row[c]).collect())
-            .collect();
-        let scores = per_pair_best_scores(
-            &permuted,
-            &sites,
-            &pair_stats,
-            min_score,
-            min_poly,
-            min_length,
-        );
-        for (pair_idx, score) in scores.into_iter().enumerate() {
+    for perm in per_permutation {
+        for (pair_idx, score) in perm.pair.into_iter().enumerate() {
             raw_maxima_by_pair[pair_idx].push(score);
         }
         if find_outer_sequence {
-            let outer_scores = per_seq_best_outer_scores(
-                &permuted,
-                &sites,
-                &outer_stats,
-                min_score,
-                min_poly,
-                min_length,
-            );
-            for (seq_idx, score) in outer_scores.into_iter().enumerate() {
+            for (seq_idx, score) in perm.seq.into_iter().enumerate() {
                 raw_maxima_by_seq[seq_idx].push(score);
             }
         }
         if find_outer_pair {
-            let outer_pair_scores = per_pair_best_outer_pair_scores(
-                &permuted,
-                &sites,
-                &outer_pair_stats,
-                min_score,
-                min_poly,
-                min_length,
-            );
-            for (pair_idx, score) in outer_pair_scores.into_iter().enumerate() {
+            for (pair_idx, score) in perm.outer_pair.into_iter().enumerate() {
                 raw_maxima_by_outer_pair[pair_idx].push(score);
             }
         }
@@ -904,7 +938,7 @@ fn geneconv_scan_impl(
     let permutation_denom = (permutations + 1) as f64;
     fragments
         .into_iter()
-        .map(|frag| {
+        .filter_map(|frag| {
             let (lambda, location, raw_scores): (Option<f64>, Option<f64>, &Vec<f64>) =
                 match frag.identity {
                     FragmentIdentity::Pair(pair_idx) => {
@@ -945,13 +979,24 @@ fn geneconv_scan_impl(
                     (count as f64 + 1.0) / permutation_denom
                 }
             };
-            (
-                frag.rec,
-                frag.parents,
-                frag.start,
-                frag.end,
-                format!("{pvalue:.5}"),
-            )
+            if pvalue > max_pvalue {
+                return None;
+            }
+            let (rec, parents) = match frag.identity {
+                FragmentIdentity::Pair(pair_idx) => {
+                    let (i, j) = pairs[pair_idx];
+                    (names[i].clone(), vec![names[j].clone(), "-".to_string()])
+                }
+                FragmentIdentity::OuterSeq(seq_idx) => (
+                    names[seq_idx].clone(),
+                    vec!["-".to_string(), "-".to_string()],
+                ),
+                FragmentIdentity::OuterPair(pair_idx) => {
+                    let (i, j) = pairs[pair_idx];
+                    (names[i].clone(), vec![names[j].clone(), names[j].clone()])
+                }
+            };
+            Some((rec, parents, frag.start, frag.end, format!("{pvalue:.5}")))
         })
         .collect()
 }
@@ -959,6 +1004,13 @@ fn geneconv_scan_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlap_pruning_keeps_distinct_regions() {
+        let fragments = vec![(10.0, 1, 10), (9.0, 5, 15), (8.0, 20, 30), (7.0, 25, 35)];
+        let kept = select_non_overlapping(fragments, 1);
+        assert_eq!(kept, vec![(10.0, 1, 10), (8.0, 20, 30)]);
+    }
 
     #[test]
     fn seq_uniqueness_marks_unique_bases() {
@@ -970,11 +1022,7 @@ mod tests {
         // site 1: seq0='A' (unique); seq1='C' and seq2='C' agree -> neither unique
         // site 2: seq0='A' and seq1='A' agree -> neither unique; seq2='G' (unique)
         // site 3: seq0='A' (unique); seq1='T' and seq2='T' agree -> neither unique
-        let site_chars: Vec<Vec<u8>> = vec![
-            b"AAAA".to_vec(),
-            b"ACAT".to_vec(),
-            b"ACGT".to_vec(),
-        ];
+        let site_chars: Vec<Vec<u8>> = vec![b"AAAA".to_vec(), b"ACAT".to_vec(), b"ACGT".to_vec()];
         let unique0 = seq_uniqueness(&site_chars, 0);
         assert_eq!(unique0, vec![false, true, false, true]);
         let unique1 = seq_uniqueness(&site_chars, 1);
@@ -997,13 +1045,9 @@ mod tests {
         let s0 = format!("{common}{unique_run}{common}");
         let s1 = format!("{common}{s1_s2_tail}{common}");
         let s2 = format!("{common}{s1_s2_tail}{common}");
-        let seqs = vec![
-            s0.into_bytes(),
-            s1.into_bytes(),
-            s2.into_bytes(),
-        ];
+        let seqs = vec![s0.into_bytes(), s1.into_bytes(), s2.into_bytes()];
         let result = geneconv_scan_impl(
-            names, seqs, 0.0, false, 1, 2, 2.0, 1, 0, 1, true, false,
+            names, seqs, 0.0, false, 1, 2, 2.0, 1, 0, 1, true, false, 1.0,
         );
         let has_outer_for_s0 = result
             .iter()
@@ -1029,7 +1073,7 @@ mod tests {
         let s2 = format!("{common}{s1_s2_tail}{common}");
         let seqs = vec![s0.into_bytes(), s1.into_bytes(), s2.into_bytes()];
         let result = geneconv_scan_impl(
-            names, seqs, 0.0, false, 1, 2, 2.0, 1, 0, 1, false, false,
+            names, seqs, 0.0, false, 1, 2, 2.0, 1, 0, 1, false, false, 1.0,
         );
         for (_rec, parents, _start, _end, _pvalue) in &result {
             assert_ne!(parents, &["-", "-"], "unexpected outer-sequence fragment");
@@ -1053,13 +1097,11 @@ mod tests {
         let s2 = format!("{agree}{agree}{agree}");
         let seqs = vec![s0.into_bytes(), s1.into_bytes(), s2.into_bytes()];
         let result = geneconv_scan_impl(
-            names, seqs, 0.0, false, 1, 2, 2.0, 1, 0, 1, false, true,
+            names, seqs, 0.0, false, 1, 2, 2.0, 1, 0, 1, false, true, 1.0,
         );
         let has_outer_pair = result
             .iter()
-            .any(|(rec, parents, _start, _end, _pvalue)| {
-                rec == "S0" && parents == &["S1", "S1"]
-            });
+            .any(|(rec, parents, _start, _end, _pvalue)| rec == "S0" && parents == &["S1", "S1"]);
         assert!(
             has_outer_pair,
             "expected an outer-pair fragment for S0/S1, got: {result:?}"

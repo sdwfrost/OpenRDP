@@ -81,7 +81,13 @@ fn prepare_pair_sequences(
     (reduced_a, reduced_b, reduced_sites)
 }
 
-fn window_score(seq_a: &[u8], seq_b: &[u8], midpoint: usize, left: usize, right: usize) -> Option<f64> {
+fn window_score(
+    seq_a: &[u8],
+    seq_b: &[u8],
+    midpoint: usize,
+    left: usize,
+    right: usize,
+) -> Option<f64> {
     let table = maxchi_table_internal(
         &seq_a[midpoint..right],
         &seq_b[midpoint..right],
@@ -132,18 +138,12 @@ fn maxchi_execute_core(
         if pair_sites.len() <= win_size {
             continue;
         }
-        let mut left = 0usize;
-        let mut right = win_size;
-        for k in k2..(pair_sites.len().saturating_sub(k2)) {
-            if right > pair_sites.len() || k > right {
-                break;
-            }
+        for (left, k) in (k2..pair_sites.len().saturating_sub(k2)).enumerate() {
+            let right = left + win_size;
             if let Some(chi2) = window_score(seq_a, seq_b, k, left, right) {
                 chi2_values[pair_idx][k] = chi2;
                 bonferroni_tests += 1;
             }
-            left += 1;
-            right += 1;
         }
     }
     if bonferroni_tests == 0 {
@@ -167,8 +167,7 @@ fn maxchi_execute_core(
     }
 
     let bonferroni_denom = bonferroni_tests as f64;
-    let dist =
-        ChiSquared::new(1.0).expect("ChiSquared(1.0) degrees of freedom is always valid");
+    let dist = ChiSquared::new(1.0).expect("ChiSquared(1.0) degrees of freedom is always valid");
     if best_chi <= 0.0 || 1.0 - dist.cdf(best_chi) >= max_pvalue / bonferroni_denom {
         return vec![];
     }
@@ -316,11 +315,8 @@ pub fn maxchi_execute_all(
     let results: Vec<(String, Vec<String>, usize, usize, f64)> = idxs
         .into_par_iter()
         .flat_map_iter(|(i, j, k)| {
-            let (poly_sites, _) = triplet_site_indices_serial(
-                &seqs_ref[i],
-                &seqs_ref[j],
-                &seqs_ref[k],
-            );
+            let (poly_sites, _) =
+                triplet_site_indices_serial(&seqs_ref[i], &seqs_ref[j], &seqs_ref[k]);
             let trio = [i, j, k];
             maxchi_execute_core(
                 &seqs_ref[i],
@@ -386,8 +382,7 @@ mod tests {
             seq0[*site] = if idx < 20 { b'A' } else { b'C' };
             seq1[*site] = if idx < 20 { b'C' } else { b'A' };
         }
-        let result =
-            maxchi_execute(&seq0, &seq1, &seq2, poly_sites, 10, 20, 1.0, false).unwrap();
+        let result = maxchi_execute(&seq0, &seq1, &seq2, poly_sites, 10, 20, 1.0, false).unwrap();
         assert!(!result.is_empty());
     }
 
@@ -408,15 +403,15 @@ mod tests {
         for (idx, site) in poly_sites.iter().enumerate() {
             seq0[*site] = if idx < 20 { b'A' } else { b'C' };
             seq1[*site] = if idx < 20 { b'C' } else { b'A' };
-            seq2[*site] = if idx < 20 { b'A' } else { b'A' };
+            seq2[*site] = b'A';
         }
         for (idx, site) in poly_sites.iter().enumerate() {
             if idx >= 20 {
                 seq2[*site] = b'A';
             }
         }
-        let result = maxchi_execute(&seq0, &seq1, &seq2, poly_sites.clone(), 10, 20, 1.0, false)
-            .unwrap();
+        let result =
+            maxchi_execute(&seq0, &seq1, &seq2, poly_sites.clone(), 10, 20, 1.0, false).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, 0);
         assert_eq!(result[0].1, vec![1usize, 2usize]);
@@ -441,7 +436,7 @@ mod tests {
         for (idx, site) in poly_sites.iter().enumerate() {
             seq0[*site] = if idx < 20 { b'A' } else { b'C' };
             seq1[*site] = if idx < 20 { b'C' } else { b'A' };
-            seq2[*site] = if idx < 20 { b'A' } else { b'A' };
+            seq2[*site] = b'A';
         }
         for site in [poly_sites[4], poly_sites[5], poly_sites[24], poly_sites[25]] {
             seq0[site] = b'-';
@@ -450,8 +445,7 @@ mod tests {
             maxchi_execute(&seq0, &seq1, &seq2, poly_sites.clone(), 10, 20, 1.0, false).unwrap();
         let strip_gaps =
             maxchi_execute(&seq0, &seq1, &seq2, poly_sites.clone(), 10, 20, 1.0, true).unwrap();
-        let strict_p =
-            maxchi_execute(&seq0, &seq1, &seq2, poly_sites, 10, 20, 0.01, true).unwrap();
+        let strict_p = maxchi_execute(&seq0, &seq1, &seq2, poly_sites, 10, 20, 0.01, true).unwrap();
         // With the chi2_contingency false-rejection guard fixed, the winning pair (B, C)
         // never involves seq0 (the only sequence carrying these 4 incidental gaps), so
         // keep_gaps now correctly detects the same strong, dominant signal as strip_gaps

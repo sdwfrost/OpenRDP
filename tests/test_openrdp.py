@@ -83,6 +83,18 @@ class TestRunScansRefMode(unittest.TestCase):
         self.assertEqual([], caught)
 
 
+class TestRunScansWorkAvoidance(unittest.TestCase):
+    basepath = os.path.dirname(os.path.abspath(__file__))
+    SHORT_INFILE = os.path.join(basepath, 'short.fasta')
+    CONFIG = os.path.join(basepath, 'test_cfg.ini')
+
+    def test_skips_upgma_when_siscan_is_not_selected(self):
+        scanner = Scanner(cfg=self.CONFIG, methods=['threeseq'])
+        with mock.patch('openrdp.setup_upgma') as setup_upgma:
+            scanner.run_scans(self.SHORT_INFILE)
+        setup_upgma.assert_not_called()
+
+
 class TestConfigureRayonThreadsForMpi(unittest.TestCase):
     """
     Tests for `_configure_rayon_threads_for_mpi`, which sizes the Rust

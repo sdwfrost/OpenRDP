@@ -75,8 +75,7 @@ mod tests {
         let seq1 = b"AAGCCTGN-C";
         let seq2 = b"AGGCATAN-G";
         let (poly, info) = triplet_site_indices_serial(seq0, seq1, seq2);
-        let (poly_par, info_par, _uninfo_par) =
-            triplet_site_indices(seq0, seq1, seq2).unwrap();
+        let (poly_par, info_par, _uninfo_par) = triplet_site_indices(seq0, seq1, seq2).unwrap();
         assert_eq!(poly, poly_par);
         assert_eq!(info, info_par);
     }

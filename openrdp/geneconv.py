@@ -761,6 +761,7 @@ class GeneConv:
                 self.min_poly, self.min_score, self.max_overlap, permutations, seed,
                 find_outer_sequence=self.find_outer_sequence,
                 find_outer_pair=self.find_outer_pair,
+                max_pvalue=self.max_pvalue,
             )
             if rust_results is not None:
                 return [r for r in rust_results if float(r[3]) <= self.max_pvalue]
@@ -875,16 +876,16 @@ class GeneConv:
             return any(a_lo <= b_hi and b_lo <= a_hi for a_lo, a_hi in ranges_a for b_lo, b_hi in ranges_b)
 
         kept = []
-        kept_ranges = []
+        kept_ranges_by_identity = {}
         for frag in fragments:
             frag_rs = frag_ranges(frag)
+            identity_ranges = kept_ranges_by_identity.setdefault(frag["pair_idx"], [])
             overlap_count = sum(
-                1 for k, k_rs in zip(kept, kept_ranges)
-                if k["pair_idx"] == frag["pair_idx"] and ranges_overlap(k_rs, frag_rs)
+                1 for kept_rs in identity_ranges if ranges_overlap(kept_rs, frag_rs)
             )
             if overlap_count < max(1, self.max_overlap):
                 kept.append(frag)
-                kept_ranges.append(frag_rs)
+                identity_ranges.append(frag_rs)
         return kept
 
     def parse_output(self, out_path):
