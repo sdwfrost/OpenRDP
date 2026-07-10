@@ -13,6 +13,7 @@ mod merge;
 mod pyrandom;
 mod rdp;
 mod siscan;
+mod threeseq;
 mod triplet;
 
 #[pyfunction]
@@ -38,6 +39,8 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(triplet::triplet_site_indices, m)?)?;
     m.add_function(wrap_pyfunction!(merge::merge_breakpoints_numeric, m)?)?;
     m.add_function(wrap_pyfunction!(geneconv::geneconv_scan, m)?)?;
+    m.add_function(wrap_pyfunction!(threeseq::threeseq_scan, m)?)?;
+    m.add_function(wrap_pyfunction!(threeseq::threeseq_hgrw_exact_tail, m)?)?;
     m.add_function(wrap_pyfunction!(rayon_num_threads, m)?)?;
     Ok(())
 }

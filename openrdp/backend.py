@@ -299,6 +299,12 @@ def geneconv_scan(names, seqs, gscale, ignore_indels, min_length, min_poly, min_
     ]
 
 
+def threeseq_scan(names, seqs):
+    if not HAS_RUST:
+        return None
+    return _rust.threeseq_scan(list(names), [_as_bytes(seq) for seq in seqs])
+
+
 def merge_breakpoints(raw_results):
     if not HAS_RUST:
         return None
