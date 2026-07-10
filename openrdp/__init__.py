@@ -31,6 +31,51 @@ aliases = {
 DNA_ALPHABET = ['A', 'T', 'G', 'C', '-', 'N']
 
 
+def _configure_rayon_threads_for_mpi(comm):
+    """
+    Size the Rust backend's Rayon thread pool to avoid oversubscription
+    when running under MPI with multiple ranks per node.
+
+    The Rust backend (`openrdp._rust`) parallelizes its own hot kernels
+    (`siscan_window_zscores`, `threeseq_scan`, `geneconv_scan`, etc.) with
+    Rayon, which lazily builds a single global thread pool on first use,
+    sized to `RAYON_NUM_THREADS` if set, else to the number of logical
+    CPUs on the machine (see `rayon::current_num_threads`, exposed via
+    `openrdp._rust.rayon_num_threads()`). This sizing is entirely
+    per-process and has no awareness of MPI: each MPI rank is a separate
+    OS process that independently imports the extension and builds its
+    own full-machine-sized pool. If multiple ranks share a node (the
+    common case for `mpiexec -n N` without one rank per node), every rank
+    would otherwise try to use ALL of that node's cores at once --
+    `ranks_per_node * ncores` threads contending for `ncores` cores,
+    which oversubscribes the CPU and can make the MPI run slower than
+    running fewer, unconstrained ranks.
+
+    This splits `comm` by shared-memory locality (`MPI.COMM_TYPE_SHARED`,
+    i.e. "which ranks are on the same physical node as me") to count
+    `ranks_per_node`, then sets `RAYON_NUM_THREADS` (if the user hasn't
+    already set it explicitly) to `ncores // ranks_per_node` for this
+    process, so all ranks on a node collectively use roughly one thread
+    per core rather than each independently claiming all of them. This
+    must happen before any Rust backend call in this process, since
+    Rayon's global pool is built lazily on first use and reads the env
+    var at that point, not afterwards; `run_scans` calls this
+    immediately after determining `nprocs`/`my_rank`, before any
+    `backend.*` call (triplet/tree construction at this point is pure
+    Python/numpy).
+    """
+    if 'RAYON_NUM_THREADS' in os.environ:
+        # Respect an explicit user override unconditionally.
+        return
+    from mpi4py import MPI
+    node_comm = comm.Split_type(MPI.COMM_TYPE_SHARED)
+    ranks_per_node = node_comm.Get_size()
+    node_comm.Free()
+    ncores = os.cpu_count() or 1
+    threads_per_rank = max(1, ncores // max(1, ranks_per_node))
+    os.environ['RAYON_NUM_THREADS'] = str(threads_per_rank)
+
+
 class ScanResults:
     """ Object to return from Scanner, derived from dict """
     def __init__(self, d):
@@ -274,6 +319,9 @@ class Scanner:
             comm = MPI.COMM_WORLD
             nprocs = comm.Get_size()
             my_rank = comm.Get_rank()
+
+            if nprocs > 1:
+                _configure_rayon_threads_for_mpi(comm)
 
         except ModuleNotFoundError:
             sys.stderr.write('Running in serial mode')
