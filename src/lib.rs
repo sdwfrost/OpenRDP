@@ -34,6 +34,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(siscan::siscan_count_patterns, m)?)?;
     m.add_function(wrap_pyfunction!(siscan::siscan_shuffle_zscore, m)?)?;
     m.add_function(wrap_pyfunction!(siscan::siscan_window_zscores, m)?)?;
+    m.add_function(wrap_pyfunction!(siscan::siscan_scan_all, m)?)?;
     m.add_function(wrap_pyfunction!(bootscan::bootscan_distances, m)?)?;
     m.add_function(wrap_pyfunction!(bootscan::bootscan_distance_replicates, m)?)?;
     m.add_function(wrap_pyfunction!(triplet::triplet_site_indices, m)?)?;

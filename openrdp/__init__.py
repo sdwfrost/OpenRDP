@@ -335,6 +335,22 @@ class Scanner:
                 ]
                 tmethods.update({'bootscan': boot})
 
+            # Bulk, all-triplets Siscan path (see `Siscan.execute_all`'s
+            # docstring / `siscan_scan_all`'s doc comment in src/siscan.rs
+            # for the full rationale): scans every triplet combination in
+            # ONE Rust call instead of once per triplet from this loop,
+            # eliminating O(n^3)-multiplied per-triplet Python overhead.
+            # Only applicable to the plain (non-reference-alignment) triplet
+            # structure this loop otherwise assumes for siscan; falls back
+            # to the per-triplet loop below if a reference alignment is in
+            # use, or if the Rust extension isn't available.
+            use_bulk_siscan = 'siscan' in tmethods and not ref_file
+            if use_bulk_siscan:
+                self.print("Starting Siscan Analysis")
+                use_bulk_siscan = tmethods['siscan'].execute_all(self.seq_names, tree, self.seed)
+                if use_bulk_siscan:
+                    self.print("Finished Siscan Analysis")
+
             temp = [] # just for bootscan
             for trp_count, triplet in enumerate(triplets):
                 self.print("Scanning triplet {} / {}".format(trp_count + 1, total_num_trps))
@@ -342,6 +358,8 @@ class Scanner:
                     if alias == 'bootscan':
                         temp.append(tmethod.execute_in_memory((trp_count, triplet), bootscan_dists_by_window))
                     elif alias == 'siscan':
+                        if use_bulk_siscan:
+                            continue
                         tmethod.execute(triplet, tree = tree, random_seed=self.seed)
                     elif alias in ('maxchi', 'chimaera'):
                         tmethod.execute(triplet, fail=self.fail)

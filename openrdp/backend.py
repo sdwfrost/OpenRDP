@@ -245,16 +245,61 @@ def siscan_shuffle_zscore(parent1, parent2, recombinant, out, ps_ind, permutatio
 def siscan_window_zscores(sequences, out, align_len, win_size, step_size, permutations, seed):
     if not HAS_RUST:
         return None
-    return _rust.siscan_window_zscores(
+    align_len = int(align_len)
+    pattern_flat, sum_flat = _rust.siscan_window_zscores(
         _as_bytes(sequences[0]),
         _as_bytes(sequences[1]),
         _as_bytes(sequences[2]),
         _as_bytes(out),
-        int(align_len),
+        align_len,
         int(win_size),
         int(step_size),
         int(permutations),
         int(seed),
+    )
+    if align_len == 0:
+        return np.empty((0, 15)), np.empty((0, 9))
+    # Reshape the flat (align_len * 15) / (align_len * 9) buffers Rust
+    # returns into 2D numpy arrays here: converting a single flat Vec<f64>
+    # to a numpy array (then reshaping, an O(1) view operation) is
+    # measurably cheaper than converting a `Vec<Vec<f64>>` (nested Python
+    # lists) would be, since numpy can bulk-copy a flat sequence instead of
+    # iterating per-row sub-lists -- see src/siscan.rs's
+    # `siscan_window_zscores` doc comment for the profiling that motivated
+    # this.
+    pattern_values = np.asarray(pattern_flat, dtype=float).reshape(align_len, 15)
+    sum_values = np.asarray(sum_flat, dtype=float).reshape(align_len, 9)
+    return pattern_values, sum_values
+
+
+def siscan_scan_all(names, sequences, align_len, tree_dist, outgroup_seq_idx, outgroup_perm,
+                     win_size, step_size, z_cut_find_signal, z_cut_find_interval):
+    """
+    Bulk, all-triplets Siscan scan (see `siscan_scan_all`'s doc comment in
+    src/siscan.rs for the full rationale/derivation): takes the WHOLE
+    alignment and internally generates every `C(n, 3)` triplet
+    combination, parallelized with Rayon across all of them in one call,
+    instead of `Siscan.execute` being called once per triplet from a
+    Python loop (which multiplies its remaining per-triplet Python
+    overhead by O(n^3) triplet growth).
+
+    Returns `None` if the Rust extension isn't available (no Python
+    fallback is implemented for this bulk path -- callers should fall
+    back to the existing per-triplet `Siscan.execute` loop in that case).
+    """
+    if not HAS_RUST:
+        return None
+    return _rust.siscan_scan_all(
+        list(names),
+        [_as_bytes(seq) for seq in sequences],
+        int(align_len),
+        [float(v) for v in tree_dist],
+        int(outgroup_seq_idx),
+        [int(v) for v in outgroup_perm],
+        int(win_size),
+        int(step_size),
+        float(z_cut_find_signal),
+        float(z_cut_find_interval),
     )
 
 

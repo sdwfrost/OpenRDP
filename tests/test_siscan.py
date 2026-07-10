@@ -110,15 +110,19 @@ class TestSiscan(unittest.TestCase):
     def test_shuffle_pattern(self):
         """
         test shuffle if we are looking for a specific pattern
+
+        `expected` is now the *exact* analytic z-score (see
+        `_siscan_analytic_null_moments` / `analytic_null_moments` in
+        src/siscan.rs), not a value sampled from a specific
+        `np.random.seed(1)` Monte Carlo run -- Siscan's null distribution
+        no longer depends on random sampling, so this is deterministic
+        regardless of permutation count or RNG state.
         """
-        np.random.seed(1)
-        expected = -0.06917
+        expected = 0.0
         parent1, parent2, recomb = self.siscan.align
         out = np.array(['T','C','T','G','C','A','A','G','C','T','A','C','T','G','G','C','G','C','A','C','A','C','A','C','G','T','T','G','G','T'])
         ps_ind = [True, 1]
 
-        # this will be the null distribution we care about
-        # [1, 4, 2, 4, 1, 1, 0, 3, 4, 1]
         zscore = self.siscan.shuffle(parent1, parent2, recomb, out, ps_ind)
         zscore = round(zscore, 5)
 
@@ -127,15 +131,17 @@ class TestSiscan(unittest.TestCase):
     def test_shuffle_sum(self):
         """
         test shuffle if we are looking for a specific pattern
+
+        `expected` is now the *exact* analytic z-score (see
+        `_siscan_analytic_null_moments` / `analytic_null_moments` in
+        src/siscan.rs), not a value sampled from a specific
+        `np.random.seed(1)` Monte Carlo run.
         """
-        np.random.seed(1)
-        expected = 1.90516
+        expected = 1.09545
         parent1, parent2, recomb = self.siscan.align
         out = np.array(['T','C','T','G','C','A','A','G','C','T','A','C','T','G','G','C','G','C','A','C','A','C','A','C','G','T','T','G','G','T'])
         ps_ind = [False, 2]
 
-        # this will be the null distribution we care about
-        # [4, 5, 6, 7, 2, 3, 3, 3, 4, 5]
         zscore = self.siscan.shuffle(parent1, parent2, recomb, out, ps_ind)
         zscore = round(zscore, 5)
 
