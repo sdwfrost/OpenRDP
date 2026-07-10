@@ -113,6 +113,20 @@ def pairwise_identity(reg_ab, reg_bc, reg_ac):
     return a_b, b_c, a_c
 
 
+def upgma_hamming_matrix(sequences):
+    """
+    Bulk all-pairs Hamming-distance matrix for `common.setup_upgma`.
+    `sequences` is the full n x L alignment (any row-iterable of
+    per-character rows, e.g. a 2D numpy char array). Returns a flat list
+    of n*n floats (row-major, symmetric, zero diagonal) matching
+    `sum(seq != seq2)` for every pair, or None if the Rust extension
+    isn't built (callers fall back to the pure-Python nested loop).
+    """
+    if HAS_RUST:
+        return _rust.upgma_hamming_matrix([_as_bytes(seq) for seq in sequences])
+    return None
+
+
 def siscan_count_patterns(seq_array):
     if HAS_RUST:
         return _rust.siscan_count_patterns(*[_as_bytes(seq) for seq in seq_array])

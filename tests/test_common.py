@@ -269,7 +269,32 @@ class TestCommon(unittest.TestCase):
         expected = expected.astype(object)
         h, out = upgma(headers, matrix)
         self.assertEqual(out.tolist(), expected.tolist())
-    
+
+    def test_setup_upgma_rust_matches_python_fallback_exactly(self):
+        """
+        `setup_upgma`'s all-pairs Hamming-distance matrix has a Rust bulk
+        path (`backend.upgma_hamming_matrix`); confirm it produces the
+        exact same matrix (raw mismatch counts, not just a statistically
+        similar tree) as the pure-Python nested loop it replaces.
+        """
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+
+        for align, names in (
+            (self.short_align, self.short_names),
+            (self.long_align, self.long_names),
+        ):
+            with self.subTest(names=names):
+                _, rust_matrix = setup_upgma(align, names)
+
+                backend.HAS_RUST = False
+                try:
+                    _, python_matrix = setup_upgma(align, names)
+                finally:
+                    backend.HAS_RUST = True
+
+                self.assertTrue(np.array_equal(rust_matrix, python_matrix))
+
     def test_upgma_trees(self):
         matrix = np.array([
             np.array([0,1.0000,3,9]),

@@ -26,6 +26,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(common::percent_diff_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(common::jc_distance_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(common::pairwise_identity_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(common::upgma_hamming_matrix, m)?)?;
     m.add_function(wrap_pyfunction!(maxchi::maxchi_table, m)?)?;
     m.add_function(wrap_pyfunction!(maxchi::maxchi_execute, m)?)?;
     m.add_function(wrap_pyfunction!(maxchi::maxchi_execute_all, m)?)?;

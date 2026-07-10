@@ -407,9 +407,52 @@ pub fn gaussian_filter_reflect(values: &[f64], sigma: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Bulk port of `common.setup_upgma`'s all-pairs distance-matrix loop
+/// (`matrix[y][x] = sum(seq != seq2)` for every `y < x`, then
+/// symmetrized). This is a raw per-site mismatch COUNT (not normalized
+/// to a percentage, and with no ACGT-validity filtering, unlike
+/// `percent_diff_bytes`), computed once per `Scanner.run_scans` call
+/// over the full n-sequence alignment -- called once, not per-triplet,
+/// but still O(n^2 * alignment_length) and worth parallelizing since it
+/// runs at pure-Python-loop speed otherwise (~4s for a 232-sequence,
+/// 2688-site alignment).
+///
+/// Returns a flattened row-major `n * n` matrix (matching
+/// `np.array([...]); matrix += matrix.T`'s symmetric, zero-diagonal
+/// result) so the Python wrapper can reshape it directly.
+#[pyfunction]
+pub fn upgma_hamming_matrix(sequences: Vec<Vec<u8>>) -> PyResult<Vec<f64>> {
+    let n = sequences.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<Vec<f64>> = (0..n)
+        .into_par_iter()
+        .map(|y| {
+            let seq_y = &sequences[y];
+            let mut row = vec![0.0f64; n];
+            for (x, seq_x) in sequences.iter().enumerate().skip(y + 1) {
+                let len = seq_y.len().min(seq_x.len());
+                let diffs = (0..len).filter(|&i| seq_y[i] != seq_x[i]).count();
+                row[x] = diffs as f64;
+            }
+            row
+        })
+        .collect();
+
+    let mut matrix = vec![0.0f64; n * n];
+    for (y, row) in rows.iter().enumerate() {
+        for x in (y + 1)..n {
+            matrix[y * n + x] = row[x];
+            matrix[x * n + y] = row[x];
+        }
+    }
+    Ok(matrix)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{chi2_contingency, gaussian_filter_reflect, identify_recombinant_idx};
+    use super::{chi2_contingency, gaussian_filter_reflect, identify_recombinant_idx, upgma_hamming_matrix};
 
     #[test]
     fn identify_recombinant_computes_each_index_independently() {
@@ -523,5 +566,40 @@ mod tests {
         for (got, want) in smoothed.iter().zip(expected.iter()) {
             assert!((got - want).abs() < 1e-6, "got {:?} want {:?}", smoothed, expected);
         }
+    }
+
+    #[test]
+    fn upgma_hamming_matrix_matches_brute_force_and_is_symmetric() {
+        let sequences: Vec<Vec<u8>> = vec![
+            b"ACGTACGT".to_vec(),
+            b"ACGAACGT".to_vec(), // 1 diff from seq0
+            b"TTTTTTTT".to_vec(), // 8 diff from seq0, 7 diff from seq1 (position 4 both differ: A vs T is a diff for seq0, and seq1 has A at pos4 too -> also diff)
+        ];
+        let matrix = upgma_hamming_matrix(sequences.clone()).unwrap();
+        let n = sequences.len();
+        assert_eq!(matrix.len(), n * n);
+        // Diagonal is zero.
+        for i in 0..n {
+            assert_eq!(matrix[i * n + i], 0.0);
+        }
+        // Brute-force cross-check + symmetry.
+        for y in 0..n {
+            for x in 0..n {
+                let expected = sequences[y]
+                    .iter()
+                    .zip(sequences[x].iter())
+                    .filter(|(a, b)| a != b)
+                    .count() as f64;
+                assert_eq!(matrix[y * n + x], expected, "mismatch at ({}, {})", y, x);
+                assert_eq!(matrix[y * n + x], matrix[x * n + y], "not symmetric at ({}, {})", y, x);
+            }
+        }
+    }
+
+    #[test]
+    fn upgma_hamming_matrix_handles_empty_and_single() {
+        assert_eq!(upgma_hamming_matrix(vec![]).unwrap(), Vec::<f64>::new());
+        let single = vec![b"ACGT".to_vec()];
+        assert_eq!(upgma_hamming_matrix(single).unwrap(), vec![0.0]);
     }
 }

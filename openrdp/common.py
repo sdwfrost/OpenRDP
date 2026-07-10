@@ -211,6 +211,20 @@ def setup_upgma(seqs, names):
 
     # get list of of ndoes, all are terminal with names of seuqences
     tree = [node(name=name) for name in names]
+
+    # Bulk Rust path: the same all-pairs raw mismatch-count matrix as the
+    # pure-Python loop below, computed in one parallelized call instead of
+    # a Python-level O(n^2) nested loop (each iteration re-converting a row
+    # to a fresh np.array). This runs once per Scanner.run_scans call, not
+    # per-triplet, but was still measured at ~4s on a 232-sequence
+    # alignment -- a real, if smaller, target for the same Rust/Rayon
+    # treatment applied to the per-triplet methods.
+    flat = backend.upgma_hamming_matrix(seqs)
+    if flat is not None:
+        n = len(names)
+        matrix = np.array(flat, dtype=float).reshape(n, n)
+        return tree, matrix
+
     matrix = [[0.000 for j in names] for i in names] # emtpy distance matrix with size of len(seq)
 
     for y, seq in enumerate(seqs):
