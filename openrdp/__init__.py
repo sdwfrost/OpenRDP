@@ -384,7 +384,7 @@ class Scanner:
 
 
         if nprocs == 1:
-            bootscan_dists_by_window = None
+            boot = None
             if 'bootscan' in self.methods:
                 if bootset:
                     boot = aliases['bootscan']['method'](self.alignment, settings = bootset,
@@ -392,15 +392,6 @@ class Scanner:
                 else:
                     boot = aliases['bootscan']['method'](self.alignment,
                                                         verbose=self.verbose, ref_align=self.ref_align if ref_file else None)
-                # Single-process fast path: keep bootstrap-replicate distance
-                # arrays in memory instead of round-tripping them through
-                # per-window HDF5 temp files (that file-based design exists
-                # only to support the MPI path below, where results must be
-                # serialized between worker processes; see
-                # Bootscan.scan_in_memory's docstring).
-                bootscan_dists_by_window = [
-                    boot.scan_in_memory(i) for i in range(0, self.alignment.shape[1], boot.step_size)
-                ]
                 tmethods.update({'bootscan': boot})
 
             # Bulk, all-triplets Siscan path (see `Siscan.execute_all`'s
@@ -450,28 +441,73 @@ class Scanner:
                 if use_bulk_chimaera:
                     self.print("Finished Chimaera Analysis")
 
-            temp = [] # just for bootscan
-            for trp_count, triplet in enumerate(triplets):
-                self.print("Scanning triplet {} / {}".format(trp_count + 1, total_num_trps))
-                for alias, tmethod in tmethods.items():
-                    if alias == 'bootscan':
-                        temp.append(tmethod.execute_in_memory((trp_count, triplet), bootscan_dists_by_window))
-                    elif alias == 'siscan':
-                        if use_bulk_siscan:
-                            continue
-                        tmethod.execute(triplet, tree = tree, random_seed=self.seed)
-                    elif alias == 'rdp':
-                        if use_bulk_rdp:
-                            continue
-                        tmethod.execute(triplet)
-                    elif alias in ('maxchi', 'chimaera'):
-                        if (alias == 'maxchi' and use_bulk_maxchi) or (alias == 'chimaera' and use_bulk_chimaera):
-                            continue
-                        tmethod.execute(triplet, fail=self.fail)
-                    else:
-                        tmethod.execute(triplet)
+            # Bulk, all-triplets Bootscan path -- same rationale as the
+            # other use_bulk_* paths above (see `Bootscan.execute_all`'s
+            # docstring / `bootscan_execute_all`'s doc comment in
+            # src/bootscan.rs). Unlike the others, this calls
+            # `scan_in_memory` itself internally, so `bootscan_dists_by_window`
+            # is only computed below as a fallback when bulk isn't usable.
+            use_bulk_bootscan = 'bootscan' in tmethods and not ref_file
+            if use_bulk_bootscan:
+                self.print("Starting Bootscan Analysis")
+                use_bulk_bootscan = tmethods['bootscan'].execute_all(self.seq_names)
+                if use_bulk_bootscan:
+                    self.print("Finished Bootscan Analysis")
 
-            if 'bootscan' in self.methods:
+            bootscan_dists_by_window = None
+            if 'bootscan' in self.methods and not use_bulk_bootscan:
+                # Single-process fast path: keep bootstrap-replicate distance
+                # arrays in memory instead of round-tripping them through
+                # per-window HDF5 temp files (that file-based design exists
+                # only to support the MPI path below, where results must be
+                # serialized between worker processes; see
+                # Bootscan.scan_in_memory's docstring).
+                bootscan_dists_by_window = [
+                    boot.scan_in_memory(i) for i in range(0, self.alignment.shape[1], boot.step_size)
+                ]
+
+            # Every per-triplet-loop method (bootscan/siscan/rdp/maxchi/
+            # chimaera) now supports a bulk, all-triplets Rust path. When
+            # every method actually present is using its bulk path, the
+            # per-triplet loop below has nothing left to do -- skip
+            # iterating `triplets` entirely, avoiding the cost of
+            # constructing a `Triplet` object (itself an FFI call into
+            # `triplet_site_indices` plus two site-classification passes)
+            # for every one of the O(n^3) triplets, only to immediately
+            # discard it.
+            bulk_flags = {
+                'bootscan': use_bulk_bootscan, 'siscan': use_bulk_siscan,
+                'rdp': use_bulk_rdp, 'maxchi': use_bulk_maxchi, 'chimaera': use_bulk_chimaera,
+            }
+            need_per_triplet_loop = any(
+                not bulk_flags.get(alias, False) for alias in tmethods
+            )
+
+            temp = [] # just for bootscan
+            if need_per_triplet_loop:
+                for trp_count, triplet in enumerate(triplets):
+                    self.print("Scanning triplet {} / {}".format(trp_count + 1, total_num_trps))
+                    for alias, tmethod in tmethods.items():
+                        if alias == 'bootscan':
+                            if use_bulk_bootscan:
+                                continue
+                            temp.append(tmethod.execute_in_memory((trp_count, triplet), bootscan_dists_by_window))
+                        elif alias == 'siscan':
+                            if use_bulk_siscan:
+                                continue
+                            tmethod.execute(triplet, tree = tree, random_seed=self.seed)
+                        elif alias == 'rdp':
+                            if use_bulk_rdp:
+                                continue
+                            tmethod.execute(triplet)
+                        elif alias in ('maxchi', 'chimaera'):
+                            if (alias == 'maxchi' and use_bulk_maxchi) or (alias == 'chimaera' and use_bulk_chimaera):
+                                continue
+                            tmethod.execute(triplet, fail=self.fail)
+                        else:
+                            tmethod.execute(triplet)
+
+            if 'bootscan' in self.methods and not use_bulk_bootscan:
                 tmethods['bootscan'].raw_results = [l for j in temp for l in j]
 
             for alias, tmethod in tmethods.items():

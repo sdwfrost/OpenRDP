@@ -411,6 +411,50 @@ class Bootscan:
         _i, triplet = arg
         return self._execute_core(triplet, lambda idx: dists_by_window[idx])
 
+    def execute_all(self, names):
+        """
+        Bulk equivalent of calling `execute_in_memory` once per triplet:
+        scans every `C(n, 3)` triplet combination in ONE Rust call
+        (`backend.bootscan_execute_all`), parallelized across all of them
+        with Rayon, instead of paying this class's remaining per-triplet
+        Python overhead (`_compute_support`'s per-window numpy
+        fancy-indexing, transition-window bookkeeping, p-value computation)
+        once per triplet from a Python loop. That per-triplet cost made
+        Bootscan the dominant remaining bottleneck once RDP/MaxChi/
+        Chimaera/Siscan were bulk-ported: measured ~2.17ms/triplet on a
+        real 40-sequence/9880-triplet benchmark subset, extrapolating to
+        ~1.24 hours on a real 232-sequence/2.05-million-triplet alignment.
+        See `bootscan_execute_all`'s doc comment in src/bootscan.rs for the
+        full port derivation.
+
+        This calls `self.scan_in_memory` once per window itself (same as
+        `execute_in_memory`'s caller normally would), so callers should NOT
+        also separately precompute `dists_by_window` when using this bulk
+        path.
+
+        :param names: list of all sequence names in the alignment (not
+            just one triplet's) -- self.align's rows correspond 1:1 to
+            these in order.
+
+        Sets `self.raw_results` directly (matching `execute_in_memory`'s
+        `raw_results` return value, flattened across all triplets) and
+        returns `True` on success. Returns `False` (leaving
+        `self.raw_results` untouched) if the Rust extension isn't
+        available, so callers can fall back to calling `execute_in_memory`
+        once per triplet instead.
+        """
+        dists_by_window = [
+            self.scan_in_memory(i) for i in range(0, self.align.shape[1], self.step_size)
+        ]
+        result = backend.bootscan_execute_all(
+            names, self.align, dists_by_window, self.num_replicates, self.win_size,
+            self.step_size, self.cutoff,
+        )
+        if result is None:
+            return False
+        self.raw_results = result
+        return True
+
     def update_results(self, raw):
         """
         put raw_results together from mpi

@@ -3,6 +3,7 @@ import numpy as np
 import os
 import math
 
+from openrdp import backend
 from openrdp.bootscan import Bootscan, _binomial_tail_probability
 from openrdp.common import TripletGenerator, read_fasta
 
@@ -169,6 +170,69 @@ class TestBootscan(unittest.TestCase):
                 self.test_long.execute_in_memory((trp_count, triplet), dists_by_window))
 
         self.assertEqual(hdf5_results, in_memory_results)
+
+    def test_execute_all_matches_per_triplet_loop(self):
+        """
+        `Bootscan.execute_all` (bulk, all-triplets Rust scan) must produce
+        results identical to calling `execute_in_memory` once per triplet
+        in `TripletGenerator` order, in non-reference-alignment mode (the
+        only mode `execute_all` supports -- see its docstring; all the
+        other fixtures in this file use `ref_align`). Both paths
+        ultimately implement the same `_execute_core` logic, so any
+        divergence would indicate a bug in the bulk port's per-triplet
+        pair-index/window bookkeeping, not a genuine algorithmic
+        difference.
+
+        Compares a normalized form of each raw result rather than the raw
+        tuples directly: the Python path's `_execute_core` builds `parents`
+        as a `tuple` while the Rust bulk path returns a `list` (a harmless,
+        pre-existing representation difference -- `Bootscan.merge_breakpoints`
+        normalizes both to `tuple` for the real pipeline's actual output, see
+        its own `parents = tuple(sorted(...))` line), so `parents` is
+        sorted and tuple-cast on both sides before comparison here.
+        """
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+
+        fixtures = [
+            ('short.fasta', {'max_pvalue': '1.0', 'win_size': '6', 'step_size': '1', 'num_replicates': '5',
+                              'random_seed': '3', 'cutoff_percentage': '0.7', 'scan': 'distances', 'np': '2'}),
+            ('long.fasta', {'max_pvalue': '1.0', 'win_size': '50', 'step_size': '5', 'num_replicates': '20',
+                             'random_seed': '3', 'cutoff_percentage': '0.7', 'scan': 'distances', 'np': '2'}),
+        ]
+        for filename, settings in fixtures:
+            with self.subTest(fixture=filename):
+                path = os.path.join(basepath, filename)
+                with open(path) as handle:
+                    names, seqs = read_fasta(handle)
+                align = np.array(list(map(list, seqs)))
+
+                per_triplet = Bootscan(align, settings=settings)
+                dists_by_window = [
+                    per_triplet.scan_in_memory(i)
+                    for i in range(0, align.shape[1], per_triplet.step_size)
+                ]
+                temp = []
+                for trp_count, triplet in enumerate(TripletGenerator(align, names)):
+                    temp.append(per_triplet.execute_in_memory((trp_count, triplet), dists_by_window))
+                per_triplet.raw_results = [l for j in temp for l in j]
+
+                bulk = Bootscan(align, settings=settings)
+                self.assertTrue(bulk.execute_all(names))
+
+                def normalize(results):
+                    return sorted(
+                        (name, tuple(sorted(parents)), start, end, pvalue)
+                        for name, parents, start, end, pvalue in results
+                    )
+
+                expected = normalize(per_triplet.raw_results)
+                actual = normalize(bulk.raw_results)
+                self.assertEqual(len(expected), len(actual))
+                for (e_name, e_parents, e_start, e_end, e_p), (a_name, a_parents, a_start, a_end, a_p) in zip(
+                        expected, actual):
+                    self.assertEqual((e_name, e_parents, e_start, e_end), (a_name, a_parents, a_start, a_end))
+                    self.assertAlmostEqual(e_p, a_p)
 
     def test_execute_long(self):
         # This fixture was regenerated after fixing a ref-mode `groupings`

@@ -402,6 +402,35 @@ def bootscan_distance_replicates(query_window, ref_window, rand_index_sets):
     return np.asarray(flat_values, dtype=float).reshape(num_replicates, num_pairs)
 
 
+def bootscan_execute_all(names, sequences, dists_by_window, num_replicates, win_size, step_size, cutoff):
+    """
+    Bulk, all-triplets Bootscan scan; see `bootscan_execute_all`'s doc
+    comment in src/bootscan.rs for the full rationale/derivation. Only
+    implements the plain (non-reference-alignment) triplet structure,
+    matching every other bulk path's `not ref_file` gating.
+
+    `dists_by_window` must be the list of per-window bootstrap distance
+    arrays `Bootscan.scan_in_memory` produces (one call per window,
+    unchanged); each is converted to `float32` here before being passed
+    across the FFI boundary as raw bytes -- an exact, lossless upcast from
+    the `float16` values `Bootscan._compute_dists` actually stores, and far
+    cheaper to marshal than a nested Python list of floats.
+    """
+    if not HAS_RUST:
+        return None
+    seqs_bytes = [_as_bytes(seq) for seq in sequences]
+    window_bytes = [np.asarray(d, dtype=np.float32).tobytes() for d in dists_by_window]
+    return _rust.bootscan_execute_all(
+        list(names),
+        seqs_bytes,
+        window_bytes,
+        int(num_replicates),
+        int(win_size),
+        int(step_size),
+        float(cutoff),
+    )
+
+
 def geneconv_scan(names, seqs, gscale, ignore_indels, min_length, min_poly, min_score,
                    max_overlap, permutations, seed, find_outer_sequence=True, find_outer_pair=False):
     if not HAS_RUST:
