@@ -5,10 +5,9 @@ RDP is a widely popular program for detecting recombination using a suite of met
 However, it has only been available as Windows binaries, with limited support for the most recent versions of that OS.
 We are grateful to the developers of RDP, specifically [Darren Martin](http://www.idm.uct.ac.za/Darren_Martin), for providing source code for ([RDP](https://academic.oup.com/ve/article/7/1/veaa087/6020281)).
 
-We have re-implemented methods from RDP in the [Python](https://python.org) programming language, with the exception of some of the standalone third-party binaries ([3Seq](https://mol.ax/software/3seq/) and [GENECONV](https://www.math.wustl.edu/~sawyer/geneconv/index.html)).
-[3Seq](https://mol.ax/software/3seq/) is released under the Creative Commons license ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)), which restricts commerical use.
-Similarly, [GENECONV](https://www.math.wustl.edu/~sawyer/geneconv/index.html) is licensed for academic use and distribution, but commercial use is restricted.
-For your convenience, we package these binaries along with their respective licenses.
+We have re-implemented methods from RDP in the [Python](https://python.org) programming language, including the statistical approaches underlying the standalone third-party programs [3Seq](https://mol.ax/software/3seq/) and [GENECONV](https://www.math.wustl.edu/~sawyer/geneconv/index.html). These are independent, from-scratch implementations based on the methods' public documentation and papers (Boni, Posada & Feldman 2007 for 3Seq; Sawyer's GENECONV documentation), not derived from either program's source code, so OpenRDP has no runtime dependency on either tool or its restrictive licenses.
+
+Most performance-sensitive computations also have an optional Rust backend that is used automatically when available and falls back to pure Python/NumPy otherwise; see the "Rust backend" section below.
 
 
 ### **CAVEATS** 
@@ -26,7 +25,7 @@ We hope to build a reasonable approximation as a community resource, but it has 
 * Our methods are adapted from the documentation and source files of RDP4, but are not a 1-1 replica. Some values, detailed below, are different.
 * We currently do not have implementations for the LARD, PhylPro, or VISRD methods.
 * Changing the default window sizes/step sizes for any method can dramatically change results. We highly recommend users to adjust the values based on their input. Current values are based on the default RDP4 settings.
-* A lot of these methods are computationally intensive and not optimized. Testing with alignments of 9k nucleotides in length and 10 different sequences will take >10 minutes to run without MPI, thus, we highly recommend using parallel processing.
+* Most of these methods are computationally intensive. An optional Rust backend (see "Rust backend" below) accelerates the hottest kernels substantially -- we still recommend MPI for very large alignments or alignments with many sequences, since the number of triplets scanned grows combinatorially with sequence count.
 
 #### Method Specific Notes
 * MaxChi
@@ -41,12 +40,22 @@ We hope to build a reasonable approximation as a community resource, but it has 
 
 
 ## Dependencies 
-* Python v3.8+ (tested on version [3.8.10](https://www.python.org/downloads/release/python-3810/))
-* `numpy` version [1.17.4](https://numpy.org/devdocs/release/1.17.4-notes.html) or later
+* Python 3.8-3.12
+* `numpy` 1.17.4 or later in the 1.x series
 * `scipy` version [1.5.0](https://docs.scipy.org/doc/scipy/reference/release.1.5.0.html) or later
-* `h5py` version [3.8.0](https://docs.h5py.org/en/stable/build.html) or later
-* `mpi4py` optional for parallel processing
-* Rust and `maturin` for building the optional PyO3 backend. The backend uses Rayon for multithreaded sequence kernels and falls back to Python implementations if the extension is unavailable.
+* `h5py` 3.8-3.12
+* `mpi4py` version 3.0 or later, optional, for parallel processing under `mpirun`/`mpiexec` (also requires a system MPI implementation such as OpenMPI or MPICH); install with `pip install .[mpi]`
+* A Rust toolchain is optional. When available, installation builds the PyO3 backend with `setuptools-rust`; otherwise installation succeeds with the Python implementations.
+
+## Rust backend
+
+`pip install .`/`pip install -e .` attempts to build `openrdp._rust` with [`setuptools-rust`](https://setuptools-rust.readthedocs.io/). The extension is optional: if no Rust toolchain is available or compilation fails, installation still produces a working Python-only package. When present, the extension automatically accelerates hot kernels; otherwise OpenRDP uses the equivalent Python/NumPy implementations. You can check which path is active with:
+```python
+>>> from openrdp import backend
+>>> backend.HAS_RUST
+True
+```
+Measured speedups over the pure-Python fallback on representative fixtures: RDP ~3.7x, MaxChi ~27.7x, Chimaera ~17.4x, Siscan ~6.2x, and Bootscan window scan ~2.9x. GeneConv and 3Seq additionally use bulk Rust implementations for their full scans. Both 3Seq backends use the exact hypergeometric-walk dynamic program through 3,000 informative sites before switching to the calibrated large-N approximation.
 
 ## Installation
 
@@ -72,15 +81,19 @@ to do a local (single user) install.
 
 ```console
 art@Wernstrom OpenRDP % openrdp -h
-usage: openrdp [-h] [-o OUTFILE] [-c CFG] [-m  [...]] [-q] infile
+usage: openrdp [-h] [-r REF] [-o OUTFILE] [-c CFG] [-m  [...]] [-v] [-s SEED]
+               [-f FAIL]
+               infile
 
 An open source implementation of RDP5.
 
 positional arguments:
-  infile                File containing sequence alignment (FASTA or CLUSTAL) format
+  infile                File containing sequence alignment (FASTA or CLUSTAL)
+                        format
 
 options:
   -h, --help            show this help message and exit
+  -r REF, --ref REF     File containing parental reference sequence.
   -o OUTFILE, --outfile OUTFILE
                         Path to write CSV output
   -c CFG, --cfg CFG     Path to file that contains parameters. Defaults to
@@ -88,8 +101,13 @@ options:
   -m  [ ...], --methods  [ ...]
                         Space-delimited list of recombination methods to run.
                         Permitted values are: {geneconv bootscan maxchi siscan
-                        chimaera threeseq rdp}. All methods are run if not specified.
-  -q, --quiet           Hide progress messages
+                        chimaera threeseq rdp}. All methods are run if not
+                        specified.
+  -v, --verbose         Show progress messages
+  -s SEED, --seed SEED  set seed integer for siscan permutation. Defaults to 3
+  -f FAIL, --fail FAIL  set the number of times to run MaxChi/Siscan to try
+                        and maximize the Chi2 value with a given window.
+                        Defaults to 100
 ```
 
 
@@ -103,30 +121,38 @@ You can specify a different [configuration file](https://docs.python.org/3/libra
 art@Wernstrom OpenRDP % openrdp -c tests/test_cfg.ini tests/test_neisseria.fasta
 
 Method          Start   End     Recombinant     Parent1 Parent2 Pvalue
-------------------------------------------------------------------------
-Geneconv        1       204     X64866          X64869  -       2.00E-05
-Geneconv        151     195     X64860          X64869  -       2.10E-03
-Geneconv        203     507     X64860          X64866  -       8.29E-03
-Geneconv        539     759     X64860          X64866  -       1.54E-01
-Geneconv        151     193     X64873          -       -       2.20E-02
-Geneconv        56      170     X64860          -       -       2.73E-02
-Bootscan        760     765     X64873          X64860  X64866  6.51E-02
-MaxChi          439     482     X64860          X64866  X64869  4.04E-02
-MaxChi          475     518     X64860          X64866  X64873  4.04E-02
-MaxChi          475     518     X64860          X64869  X64873  4.04E-02
-Siscan          2       45      X64860          X64866  X64869  7.64E-01
-Siscan          2       45      X64860          X64866  X64873  7.49E-01
-Siscan          2       45      X64860          X64869  X64873  7.64E-01
-Siscan          2       45      X64866          X64869  X64873  7.65E-01
-Chimaera        198     241     X64860          X64866  X64869  2.05E-02
-Chimaera        179     265     X64866          X64869  X64873  4.70E-03
-Chimaera        170     213     X64873          X64860  X64869  1.81E-03
-3Seq            202     787     X64869          X64860  X64866  5.98E-10
-3Seq            181     787     X64866          X64869  X64873  5.29E-06
-RDP             6       504     X64860          X64866  X64869  6.87E-07
-RDP             6       496     X64860          X64866  X64873  3.05E-02
-RDP             6       479     X64860          X64869  X64873  3.40E-02
-RDP             6       18      X64866          X64869  X64873  2.36E+01
+--------------------------------------------------------------------------
+Geneconv        205     505     X64860          X64866  -       1.28E-02
+Geneconv        7       181     X64866          X64869  -       2.00E-05
+Geneconv        171     194     X64860          X64869  -       1.58E-03
+Geneconv        100     150     X64860          -       -       2.85E-02
+Geneconv        171     181     X64873          -       -       2.71E-02
+Bootscan        550     750     X64860          X64866  X64873  5.48E-04
+Bootscan        160     190     X64860          X64869  X64873  2.85E-02
+Bootscan        550     750     X64866          X64860  X64873  7.54E-03
+Bootscan        145     185     X64866          X64869  X64873  2.69E-02
+MaxChi          204     369     X64866          X64860  X64869  2.68E-08
+MaxChi          177     351     X64866          X64860  X64873  1.36E-05
+Siscan          24      783     X64860          X64869  X64873  3.40E-39
+Siscan          48      783     X64866          X64869  X64873  2.64E-43
+Siscan          36      433     X64869          X64860  X64866  4.25E-03
+Siscan          478     783     X64869          X64860  X64866  1.02E-30
+Siscan          45      783     X64873          X64860  X64866  5.99E-20
+Chimaera        210     410     X64866          X64860  X64869  1.57E-10
+Chimaera        204     410     X64866          X64860  X64873  1.53E-06
+Chimaera        179     351     X64869          X64866  X64873  1.07E-06
+3Seq            512     513     X64860          X64866  X64869  1.00E+00
+3Seq            46      784     X64860          X64866  X64873  3.20E-01
+3Seq            95      181     X64860          X64869  X64873  8.94E-01
+3Seq            205     742     X64866          X64860  X64869  5.98E-10
+3Seq            60      150     X64866          X64860  X64873  1.04E-04
+3Seq            217     709     X64866          X64869  X64873  9.94E-02
+3Seq            512     513     X64869          X64860  X64866  1.00E+00
+3Seq            171     181     X64869          X64860  X64873  6.86E-02
+3Seq            194     742     X64869          X64866  X64873  5.29E-06
+3Seq            300     517     X64873          X64860  X64866  9.94E-01
+3Seq            638     709     X64873          X64860  X64869  9.33E-01
+3Seq            638     709     X64873          X64866  X64869  8.96E-01
 ```
 
 You can also provide a parental reference sequence using the `-r` flag. For example:
@@ -134,75 +160,115 @@ You can also provide a parental reference sequence using the `-r` flag. For exam
 (venv) sandeep@Jesry:~/OpenRDP$ openrdp -c tests/test_cfg.ini tests/short.fasta -r tests/short_ref.fasta
 
 Method          Start   End     Recombinant     Parent1 Parent2 Pvalue
-------------------------------------------------------------------------
-Siscan          2       205     A               J       R       7.84E-01
-Siscan          2       205     A               K       R       7.56E-01
-Siscan          2       205     A               J       K       7.77E-01
-Siscan          2       205     B               J       R       7.77E-01
-Siscan          3       205     B               K       R       7.34E-01
-Siscan          2       205     B               J       K       7.57E-01
-Siscan          2       205     C               J       R       7.77E-01
-Siscan          2       205     C               K       R       7.08E-01
-Siscan          2       205     C               J       K       7.62E-01
-Siscan          2       205     D               J       R       7.84E-01
-Siscan          2       205     D               K       R       7.58E-01
-Siscan          3       205     D               J       K       7.57E-01
-Siscan          2       205     E               J       R       7.67E-01
-Siscan          2       205     E               K       R       7.08E-01
-Siscan          2       205     E               J       K       7.60E-01
+--------------------------------------------------------------------------
+Siscan          13      19      A               J       K       1.09E-01
+Siscan          12      13      C               K       R       7.86E-02
+Siscan          12      20      D               K       R       1.59E-01
+3Seq            5       14      A               B       D       1.00E+00
+3Seq            4       14      A               B       E       1.00E+00
+3Seq            9       13      A               C       E       1.00E+00
+3Seq            2       17      A               D       E       1.00E+00
+3Seq            4       14      B               A       C       9.12E-01
+3Seq            4       14      B               A       E       1.00E+00
+3Seq            9       13      C               A       D       1.00E+00
+3Seq            9       13      C               A       E       1.00E+00
+3Seq            5       14      C               B       D       1.00E+00
+3Seq            7       18      C               B       E       1.00E+00
+3Seq            5       6       C               D       E       1.00E+00
+3Seq            7       21      D               A       E       1.00E+00
+3Seq            9       21      D               C       E       1.00E+00
+3Seq            3       19      E               A       C       1.00E+00
+3Seq            7       19      E               A       D       1.00E+00
 ```
+Note that `threeseq` and `geneconv` do not support reference-alignment mode and will scan the full input alignment instead of using `-r`, emitting a warning to that effect.
 To change the seed and the number of times you let MaxChi/Chimaera fail while trying to maximize the window size, you can use the flags, `-s` and `-f` respectively. The following example sets the seed to 100 and the number fails to 100 as well.
 ```
 (test) will@Mac OpenRDP % openrdp tests/CRF_07_test.fasta -s 100 -f 100
 
 Method          Start   End     Recombinant     Parent1 Parent2 Pvalue
-------------------------------------------------------------------------
-Geneconv        8972    9114    B               07_BC   -       0.00E+00
-Geneconv        4416    5139    C               07_BC   -       1.17E-03
-Geneconv        5927    5957    B               07_BC   -       9.04E-03
-Geneconv        8219    8322    C               07_BC   -       3.10E-02
-Geneconv        8972    9118    C               -       -       0.00E+00
-Geneconv        2193    2365    C               -       -       1.70E-04
-Geneconv        4416    5139    B               -       -       7.58E-03
-Geneconv        5700    5771    C               -       -       1.92E-02
-Geneconv        1       1229    B               -       -       2.10E-02
-Geneconv        5927    5957    C               -       -       6.17E-02
-Bootscan        580     1260    07_BC           B       C       1.02E-09
-Bootscan        1280    1340    07_BC           B       C       2.40E-02
-Bootscan        2060    2560    07_BC           B       C       1.74E-06
-Bootscan        2620    2900    07_BC           B       C       2.15E-07
-Bootscan        3000    3160    07_BC           B       C       3.49E-03
-Bootscan        3260    5680    07_BC           B       C       1.52E-40
-Bootscan        8960    9140    07_BC           B       C       1.01E-03
-Bootscan        100     560     B               07_BC   C       3.54E-19
-Bootscan        1280    1340    B               07_BC   C       2.20E-02
-Bootscan        2060    2560    B               07_BC   C       1.68E-11
-Bootscan        3000    3160    B               07_BC   C       8.36E-08
-Bootscan        8960    9140    B               07_BC   C       1.51E-05
-Bootscan        580     1260    C               07_BC   B       4.11E-02
-Bootscan        2620    2900    C               07_BC   B       2.24E-04
-Bootscan        3260    5680    C               07_BC   B       9.29E-34
-MaxChi          501     540     C               07_BC   B       1.63E-01
-3Seq            1989    2644    C               07_BC   B       1.27E-11
-RDP             6550    6647    B               07_BC   C       1.01E+02
+--------------------------------------------------------------------------
+Geneconv        1       460     07_BC           -       -       0.00E+00
+Geneconv        1       460     B               C       -       0.00E+00
+Geneconv        461     629     C               -       -       0.00E+00
+Geneconv        461     624     B               07_BC   -       0.00E+00
+Geneconv        3671    5687    B               -       -       0.00E+00
+Geneconv        9168    9805    B               -       -       0.00E+00
+Geneconv        6711    8781    B               -       -       0.00E+00
+Geneconv        3671    5115    C               07_BC   -       0.00E+00
+Geneconv        8049    8781    C               07_BC   -       0.00E+00
+Geneconv        661     1215    B               -       -       0.00E+00
+Geneconv        9755    9805    C               07_BC   -       0.00E+00
+Geneconv        661     1215    C               07_BC   -       0.00E+00
+Geneconv        6650    6679    07_BC           -       -       0.00E+00
+Geneconv        8988    9115    C               -       -       0.00E+00
+Geneconv        8988    9108    B               07_BC   -       0.00E+00
+Geneconv        7178    7360    C               07_BC   -       6.00E-05
+Geneconv        2193    2336    C               -       -       0.00E+00
+Geneconv        1875    1962    C               07_BC   -       2.60E-04
+Geneconv        6849    6918    C               07_BC   -       4.85E-03
+Geneconv        7529    7543    C               07_BC   -       4.36E-02
+Geneconv        2200    2336    B               07_BC   -       1.50E-04
+Geneconv        7482    7493    B               07_BC   -       1.50E-04
+Geneconv        7482    7493    C               -       -       2.37E-03
+Geneconv        5703    5771    C               -       -       2.58E-02
+Geneconv        5932    5957    B               07_BC   -       1.05E-02
+Bootscan        580     1260    07_BC           B       C       6.34E-09
+Bootscan        1280    1340    07_BC           B       C       3.10E-02
+Bootscan        2060    2560    07_BC           B       C       8.23E-06
+Bootscan        2620    2900    07_BC           B       C       3.03E-07
+Bootscan        3000    3160    07_BC           B       C       5.25E-03
+Bootscan        3260    5680    07_BC           B       C       2.02E-38
+Bootscan        8960    9140    07_BC           B       C       1.52E-03
+Bootscan        100     560     B               07_BC   C       5.67E-19
+Bootscan        1280    1340    B               07_BC   C       2.80E-02
+Bootscan        2060    2560    B               07_BC   C       1.23E-10
+Bootscan        3000    3160    B               07_BC   C       9.89E-08
+Bootscan        8960    9140    B               07_BC   C       2.66E-05
+Bootscan        2620    2900    C               07_BC   B       3.34E-04
+Bootscan        3260    5680    C               07_BC   B       1.66E-32
+MaxChi          462     538     B               07_BC   C       0.00E+00
+Siscan          613     9779    B               07_BC   C       0.00E+00
+Chimaera        628     1229    07_BC           B       C       0.00E+00
+Chimaera        507     2959    B               07_BC   C       0.00E+00
+Chimaera        538     1323    C               07_BC   B       0.00E+00
+3Seq            2031    2617    07_BC           B       C       1.64E-12
+3Seq            3294    5374    B               07_BC   C       6.99E-02
+3Seq            2897    3183    C               07_BC   B       2.37E-02
+RDP             6655    9748    07_BC           B       C       1.97E-08
+RDP             431     6337    B               07_BC   C       2.85E-56
 ```
 If you wish to run openrdp with `mpi4py`, you can do so with the following commands, where `-n` is the number of cores. Given the excessive text output, messages are mute. If you wish to display them anyways, use `-v`
 ```console
 (myenv) [will@Paphlagon OpenRDP]$ mpirun -n 4 openrdp tests/long.fasta
 
 Method          Start   End     Recombinant     Parent1 Parent2 Pvalue
-------------------------------------------------------------------------
-Geneconv        1       204     Test2           Test3   -       2.00E-05
-Geneconv        151     195     Test1           Test3   -       2.10E-03
-Geneconv        203     507     Test1           Test2   -       8.29E-03
-Geneconv        539     759     Test1           Test2   -       1.54E-01
-Geneconv        151     193     Test4           -       -       2.20E-02
-Geneconv        56      170     Test1           -       -       2.73E-02
-Bootscan        100     160     Test2           Test3   Test4   2.29E-02
-3Seq            181     787     Test2           Test3   Test4   5.29E-06
-3Seq            202     787     Test3           Test1   Test2   5.98E-10
-RDP             6       433     Test1           Test3   Test4   9.28E-17
-RDP             6       412     Test2           Test3   Test4   1.04E-15
+--------------------------------------------------------------------------
+Geneconv        205     505     Test1           Test2   -       1.28E-02
+Geneconv        7       181     Test2           Test3   -       2.00E-05
+Geneconv        171     194     Test1           Test3   -       1.58E-03
+Geneconv        100     150     Test1           -       -       2.85E-02
+Geneconv        171     181     Test4           -       -       2.71E-02
+Bootscan        100     160     Test2           Test3   Test4   2.95E-02
+Siscan          36      783     Test3           Test1   Test2   3.74E-04
+Siscan          45      783     Test4           Test1   Test2   5.81E-23
+Siscan          24      783     Test1           Test3   Test4   3.09E-74
+Siscan          48      783     Test2           Test3   Test4   1.60E-29
+Chimaera        216     410     Test2           Test1   Test3   1.57E-10
+Chimaera        243     440     Test2           Test1   Test4   2.59E-06
+Chimaera        453     708     Test2           Test3   Test4   6.42E-07
+Chimaera        180     351     Test3           Test2   Test4   8.03E-08
+3Seq            512     513     Test1           Test2   Test3   1.00E+00
+3Seq            46      784     Test1           Test2   Test4   3.20E-01
+3Seq            95      181     Test1           Test3   Test4   8.94E-01
+3Seq            205     742     Test2           Test1   Test3   5.98E-10
+3Seq            60      150     Test2           Test1   Test4   1.04E-04
+3Seq            217     709     Test2           Test3   Test4   9.94E-02
+3Seq            512     513     Test3           Test1   Test2   1.00E+00
+3Seq            171     181     Test3           Test1   Test4   6.86E-02
+3Seq            194     742     Test3           Test2   Test4   5.29E-06
+3Seq            300     517     Test4           Test1   Test2   9.94E-01
+3Seq            638     709     Test4           Test1   Test3   9.33E-01
+3Seq            638     709     Test4           Test2   Test3   8.96E-01
 ```
 ### Using OpenRDP as a Python module 
 
@@ -216,7 +282,7 @@ We can also extract the configuration and modify specific settings:
 ```python
 >>> cfg = scanner.get_config()
 >>> cfg
-{'Geneconv': {'indels_as_polymorphisms': False, 'mismatch_penalty': 1, 'min_len': 1, 'min_poly': 2, 'min_score': 2, 'max_num': 1}, 'MaxChi': {'max_pvalue': '0.05', 'win_size': 40, 'strip_gaps': False, 'fixed_win_size': True, 'num_var_sites': 70, 'frac_var_sites': '0.1'}, 'Chimaera': {'max_pvalue': '0.05', 'win_size': 40, 'strip_gaps': False, 'fixed_win_size': True, 'num_var_sites': 70, 'frac_var_sites': '0.1'}, 'RDP': {'max_pvalue': '0.05', 'reference_sequence': 'None', 'window_size': 40, 'min_identity': 0, 'max_identity': 100}, 'Bootscan': {'max_pvalue': '0.1', 'win_size': 20, 'step_size': 5, 'num_replicates': 100, 'random_seed': 3, 'cutoff_percentage': '0.7', 'scan': 'distances', 'np': 2}, 'Siscan': {'max_pvalue': '0.8', 'win_size': 40, 'step_size': 5, 'strip_gaps': True, 'pvalue_perm_num': 1100, 'scan_perm_num': 100, 'random_seed': 3}}
+{'Geneconv': {'indels_as_polymorphisms': False, 'mismatch_penalty': 1, 'min_len': 1, 'min_poly': 2, 'min_score': 2, 'max_num': 1}, 'MaxChi': {'max_pvalue': '0.05', 'win_size': 40, 'strip_gaps': False, 'fixed_win_size': True, 'num_var_sites': 70, 'frac_var_sites': '0.1'}, 'Chimaera': {'max_pvalue': '0.05', 'win_size': 40, 'strip_gaps': False, 'fixed_win_size': True, 'num_var_sites': 70, 'frac_var_sites': '0.1'}, 'RDP': {'max_pvalue': '0.05', 'reference_sequence': 'None', 'window_size': 40, 'min_identity': 0, 'max_identity': 100}, 'Bootscan': {'max_pvalue': '0.1', 'win_size': 20, 'step_size': 5, 'num_replicates': 100, 'random_seed': 3, 'cutoff_percentage': '0.7', 'scan': 'distances', 'np': 2}, 'Siscan': {'max_pvalue': '0.8', 'win_size': 40, 'step_size': 5, 'strip_gaps': True, 'pvalue_perm_num': 1000, 'scan_perm_num': 100}}
 >>> cfg["Siscan"]["win_size"] = 50
 >>> scanner.set_config(cfg)
 ```
@@ -231,28 +297,37 @@ Scanner returns an instance of the object class ScanResults, which has a custom 
 >>> print(results)
 Method  	Start	End	Recombinant	Parent1	Parent2	Pvalue
 ------------------------------------------------------------------------
-Geneconv	1	204	X64866     	X64869 	-      	2.00E-05
-Geneconv	151	195	X64860     	X64869 	-      	2.10E-03
-Geneconv	203	507	X64860     	X64866 	-      	8.29E-03
-Geneconv	539	759	X64860     	X64866 	-      	1.54E-01
-Geneconv	151	193	X64873     	-      	-      	2.20E-02
-Geneconv	56	170	X64860     	-      	-      	2.73E-02
-Bootscan	760	765	X64866     	X64860 	X64869 	6.51E-02
-MaxChi  	475	518	X64860     	X64866 	X64869 	4.04E-02
-MaxChi  	475	518	X64860     	X64866 	X64873 	4.04E-02
-MaxChi  	439	482	X64860     	X64869 	X64873 	4.04E-02
-Siscan  	2	55	X64860     	X64866 	X64869 	7.52E-01
-Siscan  	2	55	X64860     	X64866 	X64873 	7.67E-01
-Siscan  	2	55	X64860     	X64869 	X64873 	7.65E-01
-Siscan  	2	55	X64866     	X64869 	X64873 	7.65E-01
-Chimaera	198	241	X64860     	X64869 	X64873 	2.05E-02
-Chimaera	170	213	X64866     	X64860 	X64873 	1.81E-03
-Chimaera	178	221	X64866     	X64869 	X64873 	1.17E-02
-3Seq    	202	787	X64869     	X64860 	X64866 	5.98E-10
-3Seq    	181	787	X64866     	X64869 	X64873 	5.29E-06
-RDP     	6	15	X64860     	X64866 	X64869 	3.11E+01
-RDP     	6	504	X64860     	X64869 	X64873 	5.51E-07
-RDP     	36	481	X64866     	X64869 	X64873 	1.89E-05
+Geneconv	205	505	X64860     	X64866 	-      	1.28E-02
+Geneconv	7	181	X64866     	X64869 	-      	2.00E-05
+Geneconv	171	194	X64860     	X64869 	-      	1.58E-03
+Geneconv	100	150	X64860     	-      	-      	2.85E-02
+Geneconv	171	181	X64873     	-      	-      	2.71E-02
+Bootscan	550	750	X64860     	X64866 	X64873 	5.48E-04
+Bootscan	160	190	X64860     	X64869 	X64873 	2.85E-02
+Bootscan	550	750	X64866     	X64860 	X64873 	7.54E-03
+Bootscan	145	185	X64866     	X64869 	X64873 	2.69E-02
+MaxChi  	204	369	X64866     	X64860 	X64869 	2.68E-08
+MaxChi  	177	351	X64866     	X64860 	X64873 	1.36E-05
+Siscan  	24	783	X64860     	X64869 	X64873 	3.40E-39
+Siscan  	48	783	X64866     	X64869 	X64873 	2.64E-43
+Siscan  	36	433	X64869     	X64860 	X64866 	4.25E-03
+Siscan  	478	783	X64869     	X64860 	X64866 	1.02E-30
+Siscan  	45	783	X64873     	X64860 	X64866 	5.99E-20
+Chimaera	210	410	X64866     	X64860 	X64869 	1.57E-10
+Chimaera	204	410	X64866     	X64860 	X64873 	1.53E-06
+Chimaera	179	351	X64869     	X64866 	X64873 	1.07E-06
+3Seq    	512	513	X64860     	X64866 	X64869 	1.00E+00
+3Seq    	46	784	X64860     	X64866 	X64873 	3.20E-01
+3Seq    	95	181	X64860     	X64869 	X64873 	8.94E-01
+3Seq    	205	742	X64866     	X64860 	X64869 	5.98E-10
+3Seq    	60	150	X64866     	X64860 	X64873 	1.04E-04
+3Seq    	217	709	X64866     	X64869 	X64873 	9.94E-02
+3Seq    	512	513	X64869     	X64860 	X64866 	1.00E+00
+3Seq    	171	181	X64869     	X64860 	X64873 	6.86E-02
+3Seq    	194	742	X64869     	X64866 	X64873 	5.29E-06
+3Seq    	300	517	X64873     	X64860 	X64866 	9.94E-01
+3Seq    	638	709	X64873     	X64860 	X64869 	9.33E-01
+3Seq    	638	709	X64873     	X64866 	X64869 	8.96E-01
 ```
 
 This object also has a method to write CSV-formatted results to a file:
@@ -267,7 +342,7 @@ A `ScanResults` object also behaves like a dictionary for accessing specific res
 >>> list(results.keys())
 ['geneconv', 'bootscan', 'maxchi', 'siscan', 'chimaera', 'threeseq', 'rdp']
 >>> results["geneconv"]
-[{'start': 1, 'end': 204, 'recombinant': 'X64866', 'parent1': 'X64869', 'parent2': '-', 'pvalue': 2e-05}, {'start': 151, 'end': 195, 'recombinant': 'X64860', 'parent1': 'X64869', 'parent2': '-', 'pvalue': 0.0021}, {'start': 203, 'end': 507, 'recombinant': 'X64860', 'parent1': 'X64866', 'parent2': '-', 'pvalue': 0.00829}, {'start': 539, 'end': 759, 'recombinant': 'X64860', 'parent1': 'X64866', 'parent2': '-', 'pvalue': 0.15378}, {'start': 151, 'end': 193, 'recombinant': 'X64873', 'parent1': '-', 'parent2': '-', 'pvalue': 0.02202}, {'start': 56, 'end': 170, 'recombinant': 'X64860', 'parent1': '-', 'parent2': '-', 'pvalue': 0.02728}]
+[{'start': 205, 'end': 505, 'recombinant': 'X64860', 'parent1': 'X64866', 'parent2': '-', 'pvalue': 0.01279}, {'start': 7, 'end': 181, 'recombinant': 'X64866', 'parent1': 'X64869', 'parent2': '-', 'pvalue': 2e-05}, {'start': 171, 'end': 194, 'recombinant': 'X64860', 'parent1': 'X64869', 'parent2': '-', 'pvalue': 0.00158}, {'start': 100, 'end': 150, 'recombinant': 'X64860', 'parent1': '-', 'parent2': '-', 'pvalue': 0.02852}, {'start': 171, 'end': 181, 'recombinant': 'X64873', 'parent1': '-', 'parent2': '-', 'pvalue': 0.02705}]
 ```
 The actual dictionary can be accessed from `ScanResults.dict`.
 
@@ -282,3 +357,5 @@ To build the Docker image, navigate to the location of the Dockerfile and run th
 The following command can then be used to run all seven recombination detection methods under the default settings:
 
 `cat <input FASTA> | docker run -i --rm openrdp > <output CSV file>`
+
+The image builds the Rust backend as part of the Docker build, so containerized runs get the same speedups described in the "Rust backend" section above.

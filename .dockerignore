@@ -1,0 +1,13 @@
+# Host-only build artifacts that should never end up in an image: a
+# host-built (e.g. macOS) openrdp/_rust*.so would otherwise shadow the Linux
+# extension built inside the container. The Dockerfile's builder stage only
+# COPYs the specific paths it needs (not `.`), so this is defense in depth
+# rather than load-bearing, but keep it for `docker build`s that do use `.`.
+.venv/
+target/
+*.so
+__pycache__/
+*.egg-info/
+.git/
+.pytest_cache/
+*.pyc

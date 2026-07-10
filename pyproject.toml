@@ -1,24 +1,38 @@
 [build-system]
-requires = ["maturin>=1.4,<2"]
-build-backend = "maturin"
+requires = ["setuptools>=69", "setuptools-rust>=1.12,<2", "wheel"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "OpenRDP"
 version = "0.1.0"
 description = "Open Source implementation of RDP5"
-requires-python = ">=3.8"
+requires-python = ">=3.8,<3.13"
 dependencies = [
     "scipy>=1.5.0",
     "numpy>=1.17.4,<2.0.0",
-    "h5py>=3.8.0,<3.11.0",
+    "h5py>=3.8.0,<3.13.0",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
 
+[project.optional-dependencies]
+# mpi4py is imported lazily (see openrdp/__init__.py) and only needed to run
+# under `mpirun`/`mpiexec`; it also requires a system MPI implementation
+# (e.g. OpenMPI or MPICH) to be installed separately. Install with
+# `pip install .[mpi]`.
+mpi = ["mpi4py>=3.0"]
+
 [project.scripts]
 openrdp = "openrdp.cli:main"
+
+[tool.setuptools]
+packages = ["openrdp"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+openrdp = ["default.ini"]
 
 [tool.maturin]
 module-name = "openrdp._rust"
@@ -26,6 +40,4 @@ python-source = "."
 features = ["pyo3/extension-module"]
 include = [
     "openrdp/default.ini",
-    "openrdp/bin/3Seq/*",
-    "openrdp/bin/GENECONV/*",
 ]
