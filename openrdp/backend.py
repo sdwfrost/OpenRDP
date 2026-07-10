@@ -1,4 +1,6 @@
 import importlib
+import sys
+
 import numpy as np
 
 try:
@@ -14,6 +16,15 @@ def _as_bytes(seq):
     if isinstance(seq, (bytes, bytearray)):
         return bytes(seq)
     if isinstance(seq, np.ndarray):
+        if seq.dtype.kind == "U" and seq.dtype.itemsize == 4 and seq.flags["C_CONTIGUOUS"]:
+            # Fast path: numpy always stores '<U1'/'>U1' scalars as fixed
+            # 4-byte UTF-32 code units, so a single native decode+encode
+            # replaces a Python-level tolist()+join() loop. This dominates
+            # for long alignments, where per-triplet _as_bytes conversion is
+            # otherwise a large share of every backend call's wall time.
+            little = seq.dtype.byteorder in ("<", "=") and sys.byteorder == "little"
+            codec = "utf-32-le" if little else "utf-32-be"
+            return seq.tobytes().decode(codec).encode("ascii")
         if seq.dtype.kind in ("S", "U", "O"):
             return "".join(seq.astype(str).tolist()).encode("ascii")
         return bytes(seq.tolist())
@@ -262,6 +273,30 @@ def bootscan_distance_replicates(query_window, ref_window, rand_index_sets):
     ref_rows = [] if ref_window is None else [_as_bytes(row) for row in ref_window]
     index_sets = [list(map(int, indices)) for indices in rand_index_sets]
     return _rust.bootscan_distance_replicates(query_rows, ref_rows, index_sets)
+
+
+def geneconv_scan(names, seqs, gscale, ignore_indels, min_length, min_poly, min_score,
+                   max_overlap, permutations, seed, find_outer_sequence=True, find_outer_pair=False):
+    if not HAS_RUST:
+        return None
+    raw_results = _rust.geneconv_scan(
+        list(names),
+        [_as_bytes(seq) for seq in seqs],
+        float(gscale),
+        bool(ignore_indels),
+        int(min_length),
+        int(min_poly),
+        float(min_score),
+        int(max_overlap),
+        int(permutations),
+        int(seed),
+        bool(find_outer_sequence),
+        bool(find_outer_pair),
+    )
+    return [
+        (rec, parents, (start, end), pvalue)
+        for rec, parents, start, end, pvalue in raw_results
+    ]
 
 
 def merge_breakpoints(raw_results):

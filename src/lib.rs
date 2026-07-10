@@ -7,8 +7,10 @@ use pyo3::prelude::*;
 mod bootscan;
 mod chimaera;
 mod common;
+mod geneconv;
 mod maxchi;
 mod merge;
+mod pyrandom;
 mod rdp;
 mod siscan;
 mod triplet;
@@ -35,6 +37,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bootscan::bootscan_distance_replicates, m)?)?;
     m.add_function(wrap_pyfunction!(triplet::triplet_site_indices, m)?)?;
     m.add_function(wrap_pyfunction!(merge::merge_breakpoints_numeric, m)?)?;
+    m.add_function(wrap_pyfunction!(geneconv::geneconv_scan, m)?)?;
     m.add_function(wrap_pyfunction!(rayon_num_threads, m)?)?;
     Ok(())
 }

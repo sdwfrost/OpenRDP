@@ -78,6 +78,19 @@ class TestRustBackend(unittest.TestCase):
         self.assertEqual(3, len(distances[0]))
         self.assertGreater(distances[0][1], distances[0][0])
 
+    def test_geneconv_scan(self):
+        if not backend.HAS_RUST:
+            self.skipTest("Rust backend is not built")
+        names = ["A", "B", "C"]
+        seqs = ["ACGTACGTACGTACGTACGT", "ACGTACGAACGTACGTACGT", "TCGTACGTACGTACGTACGA"]
+        results = backend.geneconv_scan(names, seqs, 1.0, False, 1, 2, 2.0, 1, 199, 1)
+        for rec, parents, locs, pvalue in results:
+            self.assertIn(rec, names)
+            self.assertEqual(2, len(parents))
+            self.assertLessEqual(locs[0], locs[1])
+            self.assertGreaterEqual(float(pvalue), 0.0)
+            self.assertLessEqual(float(pvalue), 1.0)
+
     def test_merge_breakpoints_numeric(self):
         raw_results = [
             ("R", ("B", "A"), 1, 5, 0.1),
